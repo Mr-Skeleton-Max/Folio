@@ -31,6 +31,8 @@ def run(args):
         not args.reference,
         torch.float32 if args.fp32 else torch.bfloat16,
     )
+    if args.training_path:
+        model.train()
     correct = exact = steps = 0
     start = time.monotonic()
     for i in range(args.texts):
@@ -56,4 +58,9 @@ if __name__ == "__main__":
     )
     parser.add_argument("--reference", action="store_true")
     parser.add_argument("--fp32", action="store_true")
+    parser.add_argument(
+        "--training-path",
+        action="store_true",
+        help="use training geometry with frozen weights",
+    )
     run(parser.parse_args())

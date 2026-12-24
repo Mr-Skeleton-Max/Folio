@@ -1,5 +1,7 @@
 """Look up the last 48 local and 16 state records with no dense query-by-key tensor."""
 
+from functools import lru_cache
+
 import regions
 import torch
 from torch.nn import functional as F
@@ -7,15 +9,21 @@ from torch.nn import functional as F
 from .matching import Match
 
 
+@lru_cache(maxsize=8)
+def constants(device):
+    coeff = torch.as_tensor(regions._COEFF, device=device)
+    powers = torch.arange(14, device=device).float().exp2()
+    return (coeff % 256).float(), (coeff // 256).float(), powers
+
+
 def bucket_ids(key, history, ask, q):
     # Three round-robin pages of 16 have exactly the last 48 anchors as their union.
-    coeff = torch.as_tensor(regions._COEFF, device=key.device)
+    lo, hi, powers = constants(key.device)
     quant = (key[..., -96:] * 256).round().clamp(-127, 127)
     # Split the modular sum to keep every intermediate exact in FP32 on Metal.
-    low = (quant * (coeff % 256).float()).sum(-1)
-    high = (quant * (coeff // 256).float()).sum(-1) % 320
+    low = (quant * lo).sum(-1)
+    high = (quant * hi).sum(-1) % 320
     local = ((low + 256 * high) % 81920).int()
-    powers = key.new_tensor([1 << i for i in range(14)])
 
     def state(a):
         return ((a[..., 48:62] >= 0).float() * powers).sum(-1).int()

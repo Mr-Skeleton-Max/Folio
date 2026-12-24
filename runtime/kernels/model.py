@@ -9,8 +9,11 @@ from residual51 import ResidualStack
 from stack import linear, norm, swiglu
 from torch.nn import functional as F
 
+from .loss import criterion
 from .reader import read
 from .route import route
+from .scan import state as scan_state
+from .training import layout
 
 
 def project(layer, x, t):
@@ -35,6 +38,8 @@ def residual(layer, x, y):
 def ledger(layer, x, ids, t, state):
     """Retain the most recent instance of each token plus the trailing window."""
     q, k, v = project(layer, x, t)
+    if "ledger_tiles" in state:
+        return residual(layer, x, state["ledger_tiles"](q, k, v))
     at = torch.arange(t, t + len(x), device=x.device)
     times = at
     if "ledger" in state:
@@ -117,6 +122,8 @@ def shallow(m, ids, t, state, bridge, dtype):
         if "carry" not in state:
             state["carry"] = [hist.new_zeros((32000, n, 96)) for n in (4, 1)]
         mem = first(ids[None].cpu(), hist, state["carry"]).reshape_as(hist)
+    elif "group" in state and x.device.type in ("cuda", "mps"):
+        mem = scan_state(first, state["group"], hist)
     else:
         order = (ids * len(ids) + torch.arange(len(ids), device=ids.device)).argsort()
         first.grouped = (ids[order], order, order.argsort())
@@ -151,6 +158,10 @@ def bank(state, name, k, v):
 
 
 def windows(m, h, t, state, native):
+    if "window_tiles" in state:
+        for layer in m.net.layers[2:5]:
+            h = residual(layer, h, state["window_tiles"](*project(layer, h, t)))
+        return h
     dist = -m.near.expand(len(h), 65)
     loc = torch.arange(len(h), device=h.device)[:, None] + min(t, 64) - dist
     bias = h.new_zeros((len(h), 65, 4), dtype=torch.float32)
@@ -210,6 +221,7 @@ class Folio(ResidualStack):
     def __init__(self, native=True, dtype=torch.bfloat16):
         super().__init__("identity")
         self.native, self.compute_dtype = native, dtype
+        self.fast_train = native
 
     def projection(self):
         w = self.lower.net.embed.weight
@@ -217,24 +229,51 @@ class Folio(ResidualStack):
             self.compute_dtype
         )
 
+    def _sequence(self, ids, query, geometry=None):
+        if (
+            geometry is None
+            and self.training
+            and self.fast_train
+            and ids.device.type in ("cuda", "mps")
+            and len(ids) % 64 == 0
+            and len(ids) <= 8192
+        ):
+            geometry = layout(ids)
+        bridge, lo = block(
+            self.lower,
+            ids,
+            torch.arange(len(ids), device=ids.device),
+            None,
+            self.compute_dtype,
+            self.native,
+            state=geometry,
+        )
+        (z, _), hi = block(
+            self.upper,
+            ids,
+            query,
+            bridge,
+            self.compute_dtype,
+            self.native,
+            state=geometry,
+        )
+        return z, lo[0], hi[0]
+
+    def loss(self, raw, query, targets, geometry=None):
+        """Dense labels only. Pass one training sequence and all supervised query positions."""
+        if raw.ndim != 2 or len(raw) != 1:
+            raise ValueError("loss expects a single sequence [1,T]")
+        z, _, _ = self._sequence(raw[0], query, geometry)
+        return criterion(F.linear(z, self.projection()), targets)
+
     def forward(self, raw, qcpu):
         dev = self.lower.unit.device
         query = qcpu.to(dev, dtype=torch.long)
         vocab = self.projection()
         results = []
         for ids in raw.to(dev, dtype=torch.long):
-            bridge, lo = block(
-                self.lower,
-                ids,
-                torch.arange(len(ids), device=dev),
-                None,
-                self.compute_dtype,
-                self.native,
-            )
-            (z, _), hi = block(
-                self.upper, ids, query, bridge, self.compute_dtype, self.native
-            )
-            results.append((F.linear(z, vocab).float(), lo[0], hi[0]))
+            z, lo, hi = self._sequence(ids, query)
+            results.append((F.linear(z, vocab).float(), lo, hi))
         logits, self.lower_ids, chosen = [torch.stack(group) for group in zip(*results)]
         return logits, chosen, {}
 

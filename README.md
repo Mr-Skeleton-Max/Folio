@@ -55,7 +55,7 @@ python3 -m kernels.evaluate "$device" --texts 64
 python3 -m kernels.check_stream "$device" --direct
 ```
 
-[Kernel map and generation example](runtime/kernels/README.md) · [Port validation and tested configurations](docs/backends.md)
+[Training and benchmark commands](runtime/kernels/README.md#resident-training) · [Kernel map and generation example](runtime/kernels/README.md) · [Port validation and tested configurations](docs/backends.md)
 
 ### Ascend 910B
 

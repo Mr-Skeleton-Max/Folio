@@ -9,12 +9,13 @@ The two-block Folio model shares the published 156-tensor state dictionary acros
 | Component | Ascend 910B3 | NVIDIA CUDA | Apple Silicon MPS |
 |---|---|---|---|
 | Two U4 blocks and shared embedding | [ResidualStack](../block51/residual51.py) | [Folio](model.py) | [Folio](model.py) |
-| Token state and 24-position pooling | [state](ascend/state), [alignment](ascend/alignment) | PyTorch segmented scan | PyTorch segmented scan |
-| Ledger attention | [split horizon](../block44/rotate44.py), CANN | Tiled PyTorch SDPA | Tiled PyTorch SDPA |
+| Token state and 24-position pooling | [state](ascend/state), [alignment](ascend/alignment) | [CUDA scan](cuda/scan.cu) | [Metal scan](mps/scan.metal) |
+| Ledger attention | [split horizon](../block44/rotate44.py), CANN | [Compacted SDPA](training.py) | [Compacted SDPA](training.py) |
 | Candidate lookup | [routing](ascend/routing) | [Sorted buckets](route.py) | [Sorted buckets](route.py) |
 | Candidate dot products and gradients | [matching](ascend/matching) | [CUDA](cuda/matching.cu) | [Metal](mps/matching.metal) |
 | Sliding window and joint reader | [window](ascend/window), [stack](ascend/stack), [prefill](ascend/reader), [decode](ascend/decode) | [CUDA forward and backward](cuda/reader.cu) | [Metal forward and backward](mps/reader.metal) |
-| On-device gradient updates | [Training](../block52/train52.py) | [AdamW example](train_step.py) | [AdamW example](train_step.py) |
+| On-device gradient updates | [Training](../block52/train52.py) | [CUDA Graph and fused AdamW](update.py) | [AdamW](update.py) |
+| Dense training loss | PyTorch | [CUDA](cuda/loss.cu) | [Metal](mps/loss.metal) |
 | Long training with host-memory replay | [engine](../block57/engine57.py), [backward](ascend/backward), [DMA](ascend/replay) | Resident training only | Resident training only |
 | External index and KV | [SSD prefill](ascend/ssd), [Linux AIO](ascend/io) | [Stream](stream.py), Linux AIO or POSIX | [Stream](stream.py), POSIX |
 
@@ -40,6 +41,48 @@ python3 -m kernels.check_stream "$device" --direct
 The checks cover repeated rows, both attention outputs, matcher gradients, publication delay and FIFO wraparound. The evaluation uses the 1,024 held-out 8k passages with gold prefixes. The update uses shifted language tokens and leaves checkpoint files untouched. The stream check compares the final 64 queried steps of the first text with a resident forward pass. Try `--tile 253` to exercise unaligned tile boundaries.
 
 For a smaller test use `--length 1024`. For the unfused PyTorch comparison run `python3 -m kernels.evaluate "$device" --reference --length 1024`. Resident evaluation and training hold activations on device. Use Stream for long histories. CUDA targets the visible GPU by default. Set CUDA_ARCH=sm_89 for an offline Ada build.
+
+## Resident training
+
+Rebuild after updating the kernels. From the repository root, fetch the published weights and PG19 data, then run the full-step benchmark. The benchmark needs only the manifest and train00.bin from the LM dataset. The standard LM fetch installs the rest of that panel as well.
+
+```bash
+python3 fetch.py mixed
+python3 fetch.py lm
+cd runtime
+source env.sh
+device=cuda              # or mps
+bash build.sh "$device"
+python3 -m kernels.check_training "$device"
+python3 -m kernels.evaluate "$device" --training-path --texts 64
+steps=20
+if [ "$device" = mps ]; then steps=8; fi
+for task in lm copy; do
+    python3 -m kernels.train_bench "$device" --task "$task" --warmup 4 --steps "$steps" --original
+    python3 -m kernels.train_bench "$device" --task "$task" --warmup 4 --steps "$steps"
+done
+```
+
+[Trainer](update.py) accepts one sequence at a time. The following example uses the first training batch from the benchmark. Replace the batch with your own device-resident int64 input IDs of shape [1,T], query positions [Q] and labels [Q]. Supply only supervised positions with labels in [0,31999]. Use the standard logits interface for ignored labels, custom reductions or other losses.
+
+```python
+from types import SimpleNamespace
+from kernels.evaluate import WEIGHTS
+from kernels.model import load
+from kernels.train_bench import inputs
+from kernels.update import Trainer
+
+device = "cuda"  # or "mps"
+model = load(WEIGHTS, device)
+trainer = Trainer(model, lr=1e-5)
+stream = inputs(SimpleNamespace(device=device, task="lm", length=8192, steps=10, warmup=0))
+for batch in stream:
+    loss, grad_norm = trainer.step(batch)
+```
+
+The fast path batches the Ledger and sliding-window tiles for lengths divisible by 64 up to 8,192. It keeps the old token visible through the replacement query. Both blocks reuse the same sequence-specific layout. The state scan computes one affine summary per 16 rows, combines summaries across tiles and reverses the scan for gradients. The full-vocabulary loss takes BF16 logits and reduces in FP32. The reader still uses both the local window and the selected remote pages.
+
+CUDA captures the forward pass, loss, backward pass, clipping and fused AdamW after two ordinary updates. Each step rebuilds the visibility map from the new input. A change in shape, a wider set of live keys or a change in learning rate switches that step to eager execution. The graph reserves extra memory. Use `Trainer(model, graph=False)` or `--eager` for a smaller CUDA memory pool. For custom optimizers or gradient accumulation, call `model.train()` followed by `model.loss(ids, query, labels).backward()` and manage the update yourself. The graph assumes stable model and optimizer storage. Recreate the trainer after replacing weights or optimizer state.
 
 ## External storage
 

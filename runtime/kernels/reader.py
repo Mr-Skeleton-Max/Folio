@@ -22,7 +22,7 @@ def metal():
     return torch.mps.compile_shader(
         "\n".join(
             (ROOT / "mps" / name).read_text()
-            for name in ("reader.metal", "matching.metal")
+            for name in ("reader.metal", "matching.metal", "loss.metal", "scan.metal")
         )
     )
 
