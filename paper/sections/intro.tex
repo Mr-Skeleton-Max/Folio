@@ -1,0 +1,22 @@
+\section{Introduction}
+A notebook lets us consult more information than we can hold in working memory. Even as the notebook fills, a few lines may suffice to answer a question. Can an autoregressive model expand its memory while keeping the cost of finding and reading those lines low?
+
+\textbf{How much must we store?}
+Suppose we give a model $L$ symbols from a vocabulary of size $V$. Only after it has read the sequence do we specify one position to recall. If two sequences leave the same state, a query at a position where they differ defeats exact recall. The system must distinguish $V^L$ sequences, so its internal and external memory together require at least $L\log_2 V$ bits in the worst case. For fixed $V$, an array of token IDs uses $\Theta(L)$ space and answers a position query in one read. A fixed $S$-bit state suffices for at most $\lfloor S/\log_2 V\rfloor$ arbitrary symbols.
+
+\textbf{When does a model need to look back?}
+We test a harder addressing problem. After reading a long text, the model receives the opening words of one passage and must copy what follows. In a controlled study at 8k, Ledger predicts the first token correctly in 639 of 768 cases but completes only 69 passages of 32 tokens. Training with full attention in the last layer raises the count to 575, matching twelve full layers. On a subset of 256 passages, limiting this access to the first answer token cuts complete copies from 204 to zero (Table~\ref{tab:copycontrol}).
+
+\textbf{What does repeated access cost?}
+Full attention~\citep{transformer} stores a key and value per position and scans the prefix at each step. For KV storage, \citet[Fig.~1]{mflashkv} estimate \$220 per GB of GPU high-bandwidth memory (HBM), \$10--34 for host DRAM and \$1.25 for SSD. Scanning an SSD would transfer the entire history over a slower link for every token.
+
+\textbf{How cheaply can we find the relevant rows?}
+Even one score per block in sparse attention~\citep{nsa} makes search cost grow with context length. Early lookup lets computation overlap data transfer.
+
+We propose \textbf{Folio}, an autoregressive architecture that stores its index and all deep KV rows on SSD. Each block uses recent content and a recurrent state per token type to predict two index addresses. Three local layers compute the reader query while the selected pages arrive.
+
+\begin{itemize}[leftmargin=1.1em,itemsep=2pt,topsep=2pt]
+\item \textbf{Low-cost indexing.} Each block ranks at most 64 records. At 1M tokens the two blocks together read 47.97\,KiB of index pages per step, including maintenance, to select 32\,KiB from 2\,GiB of KV.
+\item \textbf{Long-range retrieval and utilization.} At 8k, Folio copies 97.75\% of 64-token passages exactly and solves 96.39\% of five-source voting groups. Full attention scores 38.48\% and 6.54\% under the same training budget. At 1M, masking reads more than 128k tokens back raises the jointly trained model's next-token loss on all seven test passages from one book (Figure~\ref{fig:remote}c).
+\item \textbf{End-to-end performance.} At 1M, Folio and full attention decode at 54.39 and 23.15 tokens/s with 351 and 13,074\,MiB of peak device memory for tensors. Separate training runs reach 33,655 and 2,666 tokens/s, respectively.
+\end{itemize}

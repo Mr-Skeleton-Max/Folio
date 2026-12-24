@@ -1,0 +1,44 @@
+\section{Why Keep a Record of Individual Occurrences?}
+\label{sec:copycontrol}
+\fulltable{\textbf{Exact copying with and without a full-history read.} At 8k we count correct first tokens and complete passages. The right panel restricts full attention in layer 12 to the indicated steps on the original 256 short passages. Other steps use a sliding window. We apply this intervention only to models trained with full attention in layer 12.}
+\label{tab:copycontrol}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}llcccccc@{}}
+\toprule
+\multicolumn{2}{c}{Training architecture} & \multicolumn{3}{c}{Correct predictions at 8k} & \multicolumn{3}{c}{Exact copies out of 256}\\
+\cmidrule(lr){1-2}\cmidrule(lr){3-5}\cmidrule(lr){6-8}
+Layers 1--11 & Layer 12 & First token & 32 tokens & 256 tokens & All steps & Step 1 only & Steps 2--32\\
+\midrule
+SWA & SWA & 174/768 & 0/768 & 0/736 & --- & --- & ---\\
+Gated DeltaNet & Gated DeltaNet & 285/768 & 0/768 & 0/736 & --- & --- & ---\\
+Ledger & Ledger & 639/768 & 69/768 & 0/736 & --- & --- & ---\\
+\midrule
+SWA & Full & 754/768 & 564/768 & 174/736 & 202 & 0 & 9\\
+Gated DeltaNet & Full & 759/768 & 592/768 & 188/736 & 208 & 0 & 6\\
+Ledger & Full & 757/768 & 575/768 & 166/736 & 204 & 0 & 8\\
+Full & Full & 756/768 & 575/768 & 186/736 & 206 & 192 & 206\\
+\bottomrule
+\end{tabular*}
+\closetable
+\begin{columnsbody}
+\subsection{Copying a Passage Chosen After Reading}
+\citet{copying} derive limits on copying with a fixed-size state. When a model first reads a passage, it has no advance notice that it will need to reproduce it. Only the final cue identifies the passage. We score the first token and the entire continuation separately to distinguish a correct start from sustained recall.
+
+\textbf{Task.}
+We repeat a unique 16-token cue from held-out FineWeb-Edu~\citep{fineweb} text more than 6,144 tokens after the source passage ends. We score the top prediction given the true prefix. Every token must match. We score the first token on the 32-token set and sample separate passages for the 256-token test.
+
+\textbf{Controls.}
+Sliding-window attention (SWA)~\citep{swa} retains recent positions. Ledger~\citep{ledger} also keeps the latest occurrence of each token type. Gated DeltaNet~\citep{gdn} updates a fixed-size recurrent state. For each architecture we train a second model with full attention in layer 12. The reference uses full attention throughout.
+
+All seven models have about 71M parameters, width 512 and four heads. Each trains from scratch on the same 131,072,000 tokens in 8,000 updates (seed 715). Training grows from 512 to 8,192 tokens and mixes copying, partial cues, frequency and recency questions. We pool two sets per length (256 and 512 short passages, 96 and 640 long ones).
+
+\textbf{Sustained recall.}
+Pure Ledger often recovers the first token. All three models without full attention fail every 256-token passage. Replacing the final layer with full attention brings the three models to 564--592 complete short copies and 166--188 complete long copies. Full attention throughout gives 575 and 186.
+
+\subsection{When Does the Reader Need the Source?}
+The hybrids need access beyond the first step. We freeze the weights and use either full or windowed attention in layer 12 at each answer position. Allowing full access only at step one preserves first-token accuracy but leaves zero complete copies in each hybrid. Allowing it only after step one leaves six to nine. With eleven earlier full layers, the model still completes 192 passages when layer 12 reads globally only at step one.
+
+\textbf{Which value supplies the answer?}
+The Ledger hybrid starts 230 passages with sixteen correct predictions. With queries and keys fixed, we swap the value at source token sixteen with that of a different nearby token in layer 12. Prediction sixteen follows the replacement in 228 cases, versus zero when swapping two unrelated values. The model still reads the source midway through the answer.
+
+\input{sections/related}
+\end{columnsbody}

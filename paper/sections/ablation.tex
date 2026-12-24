@@ -1,0 +1,31 @@
+\begin{columnsbody}
+\subsection{What Passes Between Readers?}
+\label{sec:transfer}
+\textbf{Replaying the second lookup recovers little.}
+The two-reader model without the direct residual copies 250/256 passages. Masking its first remote read leaves 16. Restoring the second reader's original anchors and confidence scores raises the count to only 18. The first read also supplies information through the hidden states.
+
+\textbf{Training changes the role of a read.}
+A model trained with only the second reader completes 251/256 of the same passages. The small effect of omitting the first reader during training thus coexists with a large effect of removing it at evaluation. Five-source voting behaves differently. Removing the first read raises accuracy from 40.82\% to 52.15\%, but replaying the second lookup brings it back to 40.43\% (Appendix~\ref{app:stack}).
+
+\textbf{The residual helps most when several conditions change together.}
+In Table~\ref{tab:stack} the last reader sees both possible answers in every conditional pair with either connection. Adding the residual reduces errors from 634 to 97 when we change 32 conditions per text. When one question appears in each new text, the model without the direct residual passes 44/64 pairs and Folio-Mixed passes 39/64. The gain is specific to the grouped test.
+\end{columnsbody}
+\input{figures/address}
+\begin{columnsbody}
+\subsection{How Wide Should an Address Be?}
+\label{sec:width}
+A wide key can miss a short cue. A narrow key makes more sources compete for the same slots. We isolate these effects in six-layer models with one reader, so another block cannot compensate for a missed page.
+
+\textbf{A single extra token can break a match.}
+We replace the token following a cue more than 4,096 positions before the query. A pair requires both the original and modified answers. An eight-token index passes 124/128 pairs with eight cue tokens and 74/128 with seven. Six-layer full attention passes 120 and 110. With seven tokens the index delivers the source page on both inputs for just 79 pairs, including all 74 successes.
+
+The eighth input to the address now comes from unrelated text. On a larger panel, the primary address matches at source and query in 3/256 pairs. A secondary address matches in all 256 but retains the source in only 110. With weights frozen, shortening the primary key to seven tokens raises candidate coverage from 147 to 256 and exact pairs from 136 to 228.
+
+\textbf{Shortening the key helps more than adding short cues.}
+Training on six- and seven-token cues leaves the eight-token key at 124/256 on seven-token prompts. Training a seven-token key on the original curriculum gives 237/256. Changing both gives 251/256 at both seven and eight tokens (Figure~\ref{fig:address}a).
+
+\textbf{Lookup and ranking favor different spans.}
+With 48 content slots per bucket, two-, four- and eight-token keys miss 133, one and twelve of 448 target rows at 1M. Four tokens also beat eight on short cues, 726/768 pairs to 398/768. This tradeoff follows Proposition~\ref{prop:life}. A direct hit requires a matching bucket and a surviving record. We therefore use four tokens for lookup.
+
+\textbf{Longer spans help rank the candidates.} At width four, both ranking rules expose 447/448 targets, but combining eight-, six- and four-token scores completes 23/24 passages against 15/24 for four-token scoring alone (Appendix~\ref{app:width}). This motivates a short address followed by a comparison over a longer context.
+\end{columnsbody}

@@ -1,0 +1,21 @@
+\input{figures/systems}
+\begin{columnsbody}
+\section{End-to-End Performance}
+\subsection{Decoding with the Index and KV on SSD}
+\label{sec:systems}
+At 1M, Folio-Joint decodes at 54.39 tokens/s against 23.15 for pretrained full attention. Both receive the same PG19 inputs one token at a time and return each prediction to the host (Figure~\ref{fig:systems}a). Appendix~\ref{app:paired} reports prefill and total time.
+
+\textbf{Device memory grows slowly.}
+From 8k to 1M the KV archive grows $128\times$ to 2\,GiB. The SSD index has 2\,GiB of logical capacity. Distinct types rise from 1,883 to 11,420. Peak active tensors rise from 313 to 351\,MiB for Folio-Joint and from 416 to 13,074\,MiB for full attention (Appendices~\ref{app:layout} and~\ref{app:capacity}).
+
+\textbf{Most lookup time overlaps computation.}
+At 32k in a one-block test, lookup takes 3.86\,ms and the reader waits 0.29\,ms. The intervening layers hide 92.5\% of lookup time (Appendix~\ref{app:io}).
+
+\subsection{How Does Training Scale?}
+Folio-Mixed overtakes full attention at 64k in the matched update benchmark. At 32k the rates are 43,918 and 66,225 tokens/s. From 128k to 1M the speed ratio rises from $1.82\times$ to $12.62\times$ (Figure~\ref{fig:systems}c).
+
+At 1M, replay from host RAM gives Folio-Mixed 33,655 tokens/s with 8.70\,GiB of active tensors. Full attention with selective recomputation reaches 2,666 tokens/s with 26.85\,GiB (Appendix~\ref{app:train}).
+
+\input{sections/discussion}
+\input{sections/conclusion}
+\end{columnsbody}

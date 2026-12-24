@@ -1,0 +1,53 @@
+\section{Training Objectives and Language History}
+\label{app:objectives}
+\begin{center}
+\tabsetup
+\captionof{table}{\textbf{Four checkpoints on the same 64 PG19 books at 8k.} We rescore Folio-Mixed from Table~\ref{tab:stack} on these books. Each supplies 8,191 language labels. Copy and voting scores are exact percentages. The last three columns count pairs with both options visible on both inputs, pairs where the prediction changes, and pairs answered correctly twice. The final two rows start from Folio-LM.}
+\label{tab:objectives}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrrrrrr@{}}
+\toprule
+ & & \multicolumn{3}{c}{Exact copy (\%)} & Five votes & \multicolumn{3}{c}{Conditional pairs / 2,048}\\
+\cmidrule(lr){3-5}\cmidrule(lr){7-9}
+Checkpoint & PPL & 8 & 32 & 64 & Exact (\%) & Both visible & Changed & Both correct\\
+\midrule
+Folio-Mixed & 272.17 & 98.83 & 98.44 & 97.17 & 96.78 & 2,048 & 1,946 & 1,944\\
+Folio-LM & 39.49 & 5.66 & 0.00 & 0.00 & 0.10 & 2,047 & 228 & 0\\
+\quad + retrieval only & 3,115.05 & 99.12 & 98.34 & 97.66 & 91.85 & 2,048 & 39 & 22\\
+\quad + retrieval and LM (Joint-8k) & 41.01 & 99.02 & 97.36 & 95.90 & 86.77 & 2,045 & 39 & 15\\
+\bottomrule
+\end{tabular*}
+\end{center}
+\input{figures/horizon}
+\fulltable{\textbf{Extending language history from Joint-8k.} After 64 more updates the continuous arm yields Folio-Joint. PPL uses the same 1,024 final labels per book within each row. The 8k reference uses Folio-Joint. Retrieval shows counts out of 64 (reset / continuous). Dashes mark untested tasks.}
+\label{tab:joint}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrrrrr@{}}
+\toprule
+ & & \multicolumn{3}{c}{Language perplexity} & \multicolumn{3}{c}{Exact retrieval groups}\\
+\cmidrule(lr){3-5}\cmidrule(lr){6-8}
+Length & Books & Reset & Continuous & 8k reference & Copy 64 & Five sources & Conditional\\
+\midrule
+8k & 52 & 34.53 & 34.23 & 34.23 & 63 / 63 & 58 / 61 & 1 / 2\\
+64k & 52 & 146.01 & 35.10 & 34.23 & 61 / 61 & 52 / 52 & 0 / 0\\
+128k & 19 & 165.39 & 33.53 & 31.83 & 59 / 59 & 46 / 48 & 1 / 0\\
+1M & 1 & 141.39 & 21.28 & 14.79 & 1 / \textbf{43} & --- & ---\\
+\bottomrule
+\end{tabular*}
+\closetable
+
+\begin{columnsbody}
+\textbf{Adding retrieval.}
+Both continuations receive the same 8,750 retrieval updates. Adding language batches preserves PPL at 41.01 versus 3,115.05 for retrieval alone. Joint-8k picks one of the two options on 4,080/4,096 inputs and passes 0.73\% of pairs. Retrieval alone gives 4,087/4,096 and 1.07\%. Folio-Mixed passes 94.92\%.
+
+On eight fixed endings, 64k PPL rises from 34.71 to 159.58 over the last 5,000 joint updates (Figure~\ref{fig:joint}b).
+
+\textbf{Which read changes the loss?}
+For Joint-8k, masking the first remote read lowers 64k PPL from 154.55 to 43.19 on 52 books. On separate 64k retrieval inputs, copying falls from 60/64 to zero and voting from 56/64 to zero. 
+
+\textbf{Changing the language history.}
+\label{sec:joint}
+Both arms resume Joint-8k. For 64 updates one arm processes eight independent 8k segments. The other reads the same book continuously for 64k tokens, adding seven boundary labels. Both arms receive identical retrieval batches of length 8k.
+
+Continuous history gives lower loss than reset on all 52 books at 64k and all 19 at 128k (Table~\ref{tab:joint}). Up to 128k the models copy equally many passages. At 1M the reset model and Folio-Joint start 60 and 63 passages correctly and finish one and 43, respectively. Errors with the source row visible fall from 239 to 13.
+
+On the variable-length 1M test, both see 447/448 targets and complete 3/24 and 20/24 passages (Figure~\ref{fig:joint}c). 
+\end{columnsbody}

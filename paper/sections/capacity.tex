@@ -1,0 +1,52 @@
+\section{Active Token Types and Storage Precision}
+\label{app:capacity}
+There are two ways to reduce the space occupied by token states. Allocate a row when a type first appears, or store fewer bytes per row. We count the rows required by the first strategy and run the second strategy in the two-block model.
+
+\paragraph{How many states are live?}
+On the PG19 stream in Table~\ref{tab:paired}, the model has seen 11,420 distinct types at 1M. The last 64 positions contain 39 types. The next step therefore needs $11{,}420+64-39=11{,}445$ Ledger rows per block. The separate recurrent table has five 96-dimensional vectors per type. Its active entries occupy 41.82\,MiB in FP32 across two blocks. The implementation allocates all 32,000 entries per block, or 117.19\,MiB total.
+
+\begin{center}
+\tabsetup
+\captionof{table}{\textbf{Counting states on WikiText-103.} Each length uses all complete, disjoint windows of that many tokens. We report mean distinct types and mean retained Ledger rows with a 64-token window, rounded to integers. Each window begins with empty state. The two tokenizers cover different amounts of text per window.}
+\label{tab:types}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrrrr@{}}
+\toprule
+ & \multicolumn{3}{c}{Qwen3} & \multicolumn{3}{c}{DeepSeek-V4.1}\\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}
+Length & Windows & Types & Rows & Windows & Types & Rows\\
+\midrule
+64k & 1,684 & 8,508 & 8,524 & 1,622 & 8,983 & 8,998\\
+1M & 105 & 31,376 & 31,392 & 101 & 33,722 & 33,738\\
+4M & 26 & 42,319 & 42,335 & 25 & 46,279 & 46,294\\
+16M & 6 & 50,668 & 50,681 & 6 & 55,720 & 55,739\\
+64M & 1 & 59,368 & 59,380 & 1 & 64,686 & 64,700\\
+\bottomrule
+\end{tabular*}
+\end{center}
+
+\paragraph{Changing the tokenizer.}
+We repeat the counting procedure on the training split of WikiText-103~\citep{wt103} with the Qwen3 and DeepSeek-V4.1 tokenizers~\citep{qwen,dsv}. Following the Ledger protocol, we skip the first 60 million characters and encode successive 10,000-character chunks without special tokens. The streams contain 110,420,829 and 106,307,241 tokens. Table~\ref{tab:types} uses token IDs alone. From 1M to 64M the mean number of distinct types grows by factors of 1.89 and 1.92, respectively.
+
+\paragraph{Storing the recurrent state.}
+We retain FP32 arithmetic for the parallel scans and incremental updates. The half-precision variant writes its five vectors back in FP16 at each chunk boundary and each decoding step. The local window and active Ledger rows stay in BF16. In Table~\ref{tab:precision} the state sizes include both dense tables after initialization.
+
+\begin{center}
+\tabsetup
+\captionof{table}{\textbf{Stored precision at 128k.} Joint records with all candidates, using two fresh sessions per row. One session scores the next 256 book tokens. The other generates 480 tokens across 16 passages. Agreement counts token matches to the first row. Exact counts passages matching the source. File size includes the index features and both KV archives.}
+\label{tab:precision}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}llrrrrrr@{}}
+\toprule
+ & & \multicolumn{2}{c}{Storage (MiB)} & \multicolumn{2}{c}{Book} & \multicolumn{2}{c}{Greedy generation}\\
+\cmidrule(lr){3-4}\cmidrule(lr){5-6}\cmidrule(lr){7-8}
+State & KV & State & Files & PPL & Agree / 256 & Exact / 16 & Agree / 480\\
+\midrule
+FP32 & BF16 & 117.19 & 320 & 49.06 & 256 & 14 & 480\\
+FP16 & BF16 & 58.59 & 320 & 48.64 & 247 & 14 & 480\\
+FP16 & INT8 & 58.59 & 192 & 48.64 & 247 & 14 & 480\\
+FP16 & INT4 & 58.59 & 128 & 48.63 & 250 & 15 & 465\\
+\bottomrule
+\end{tabular*}
+\end{center}
+
+\paragraph{Packing a row.}
+Each 512-coordinate KV row uses symmetric integer quantization in groups of 64. We recover positions from the record and slot numbers, freeing 16 bytes including padding for eight FP16 scales. The ranking features occupy 240 bytes. INT8 therefore uses $512+240+16=768$ bytes per position per block, and INT4 uses 512. With FP16 states and INT8 KV, the recurrent table shrinks by half and the files by 40\%. All 480 generated tokens match the BF16 reference. With INT4, fifteen generated tokens change.

@@ -1,0 +1,57 @@
+\section{Language History and Retrieval}
+\label{app:lm}
+\paragraph{Matched book endings.}
+Folio-LM and twelve-layer full attention each train from scratch with AdamW~\citep{adamw} on 40,960 sequences of length 8,192 from 7,739 PG19 books (335,503,360 targets). The 64-book test scores 524,224 labels. Including evaluation and checkpoints, training takes 2\,h 20\,min and 2\,h 52\,min respectively.
+
+Each length selects books long enough to supply that prefix. We recompute the 8k baseline on the same endings in each row.
+
+\begin{table}[!ht]
+\caption{PG19 perplexity after pretraining. Within a row, both lengths predict the same 1,024 labels per book. Here 8k denotes prefix length. Section~\ref{sec:lm} separately scores all 8,191 labels of each 8k test sequence.}
+\tabsetup
+\begin{tabular*}{.90\linewidth}{@{\extracolsep{\fill}}lrrrrr@{}}
+\toprule
+ & & \multicolumn{2}{c}{Folio-LM} & \multicolumn{2}{c}{Full attention}\\
+\cmidrule(lr){3-4}\cmidrule(lr){5-6}
+Length & Books & 8k & Extended & 8k & Extended\\
+\midrule
+8k & 90 & 34.59 & 34.59 & 34.55 & 34.55\\
+16k & 90 & 34.59 & 34.58 & 34.55 & 34.41\\
+32k & 77 & 33.23 & 33.18 & 33.12 & 33.06\\
+64k & 52 & 33.23 & 33.42 & 33.08 & 33.49\\
+128k & 19 & 30.98 & 31.58 & 30.74 & 31.67\\
+256k & 4 & 22.63 & 22.85 & 22.43 & 23.11\\
+512k & 2 & 18.52 & 18.00 & 18.73 & 19.84\\
+1M & 1 & 16.18 & 14.73 & 16.55 & 18.44\\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+\paragraph{Model and optimization.}
+Both models use width 256, four heads, 32,000 SentencePiece tokens and tied embeddings. Gated feed-forward widths are 704 (Folio-LM) and 576 (full attention). We use one 8k sequence per update, AdamW $(0.9,0.95)$, weight decay 0.01 and unit gradient clipping. Learning rate rises to $5\times10^{-4}$ over 1,000 steps and decays linearly to 15\% of peak in the last 30\%. We use one seed and resample books for intervals. Training rates are 41,059 and 33,181 tokens/s. Full attention uses 512-query tiles here and 8k tiles with tiled vocabulary loss in Appendix~\ref{app:train}.
+
+\paragraph{Address exploration.}
+During language pretraining we flip low-magnitude sign bits to probe two extra state addresses for 500 steps, then one through step 1,250. Later updates and evaluation use the base budget.
+
+\paragraph{Retrieval continuation.}
+Both continuations of Folio-LM grow from 128 tokens to 8k for copying, then from 512 to 8k for mixed retrieval. A four-step cycle alternates copying, selection, copying and voting. Joint-8k also receives one unmodified sequence per step (Table~\ref{tab:objectives}).
+
+\paragraph{Changing the history of the language loss.}
+Both arms reset AdamW at Joint-8k. Each update pairs eight consecutive segments of a new book with the same retrieval batch across arms. The learning rate reaches $3\times10^{-5}$ in four updates. The losses receive equal weight and the joint gradient norm is clipped at one. Resampling books in pairs 10,000 times gives 95\% intervals for the continuous-to-reset perplexity ratio of $[0.215,0.270]$ at 64k and $[0.165,0.254]$ at 128k.
+
+\begin{table}[!ht]
+\caption{1M copying with true prefixes. The starting checkpoint is Joint-8k. A target is visible when its KV row reaches the final reader. The fixed panel uses 64-token answers. The variable-length panel uses new passages at each length. Table~\ref{tab:replay} uses a separate book.}
+\tabsetup
+\begin{tabular*}{.95\linewidth}{@{\extracolsep{\fill}}llrrr@{}}
+\toprule
+Passages & History & Source visible & Correct tokens & Exact passages\\
+\midrule
+Fixed & Joint-8k & 4,009/4,096 & 3,771/4,096 & 0/64\\
+ & Reset at 8k & 4,007/4,096 & 3,781/4,096 & 1/64\\
+ & Folio-Joint & 4,073/4,096 & 4,062/4,096 & 43/64\\
+Variable lengths & Reset at 8k & 447/448 & 360/448 & 3/24\\
+ & Folio-Joint & 447/448 & 443/448 & 20/24\\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+Four backgrounds supply 64 fixed passages with gaps of 1,040,780 to 1,048,259 tokens. The voting and conditional groups in Table~\ref{tab:joint} use two backgrounds. Table~\ref{tab:distance} uses four for its length sweep. The variable-length panel crosses four prompt widths $\{6,10,14,20\}$ with six continuation lengths $\{8,12,16,20,24,32\}$ at each length.

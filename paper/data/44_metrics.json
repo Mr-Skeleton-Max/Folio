@@ -1,0 +1,1491 @@
+{
+  "training": {
+    "positions": 2016,
+    "changed": 0,
+    "max_logit": 0.0,
+    "grad_rel": 0.0003903930773958564,
+    "1024": {
+      "ms": [
+        68.27170448377728,
+        66.79555051960051
+      ],
+      "tps": [
+        119991.14511556661,
+        122642.89965835579
+      ],
+      "wins": 6
+    },
+    "8192": {
+      "ms": [
+        75.55373315699399,
+        70.05268218927085
+      ],
+      "tps": [
+        108426.1446483094,
+        116940.56164568488
+      ],
+      "wins": 6
+    }
+  },
+  "quality": {
+    "rows": 1536,
+    "digest": "eb8a937bf60971c7c817a5263cadd7a8f3bdad2251d1914e4dfe8b007e79862f",
+    "ppl": [
+      248.5051385435921,
+      248.5051385435921
+    ],
+    "changed": {},
+    "lm_tokens": 49152,
+    "max_loss_delta": 0.0
+  },
+  "stream": {
+    "n": 192,
+    "total": 3584,
+    "exact": [
+      184,
+      184
+    ],
+    "predictions_changed": 0,
+    "changed_cases": 0,
+    "gained": 0,
+    "lost": 0,
+    "page_hits": [
+      3580,
+      3580
+    ],
+    "page_hit_changes": 0,
+    "digest": "21a0982ed3d6a867d653790ff5574f38110cd9ccf5cf8be92c0f6458ee786047",
+    "lengths": {
+      "8192": {
+        "n": 24,
+        "total": 448,
+        "exact": [
+          24,
+          24
+        ],
+        "predictions_changed": 0,
+        "changed_cases": 0,
+        "gained": 0,
+        "lost": 0,
+        "page_hits": [
+          448,
+          448
+        ],
+        "page_hit_changes": 0,
+        "fill": [
+          1484.8578447472153,
+          2900.154065423593
+        ],
+        "length": [
+          41.99871991058419,
+          49.007428871182164
+        ],
+        "live": [
+          1776,
+          1776
+        ],
+        "files": [
+          [
+            46460928,
+            8388608
+          ],
+          [
+            46469120,
+            8392704
+          ]
+        ],
+        "io": [
+          {
+            "index_read": 3112,
+            "index_write": 3072,
+            "kv_read": 3014,
+            "kv_write": 384
+          },
+          {
+            "index_read": 3112,
+            "index_write": 3072,
+            "kv_read": 3018,
+            "kv_write": 384
+          }
+        ],
+        "state": [
+          {
+            "VmHWM": 1753964,
+            "VmRSS": 1753964,
+            "RssAnon": 1182572,
+            "RssFile": 570876,
+            "read_bytes": 39849984,
+            "write_bytes": 74575872,
+            "allocated": 131214336,
+            "reserved": 278921216,
+            "peak": 181076992
+          },
+          {
+            "VmHWM": 1746812,
+            "VmRSS": 1746812,
+            "RssAnon": 1174568,
+            "RssFile": 571728,
+            "read_bytes": 39866368,
+            "write_bytes": 74567680,
+            "allocated": 129668096,
+            "reserved": 312475648,
+            "peak": 177633280
+          }
+        ]
+      },
+      "16384": {
+        "n": 24,
+        "total": 448,
+        "exact": [
+          23,
+          23
+        ],
+        "predictions_changed": 0,
+        "changed_cases": 0,
+        "gained": 0,
+        "lost": 0,
+        "page_hits": [
+          448,
+          448
+        ],
+        "page_hit_changes": 0,
+        "fill": [
+          2291.2347789559003,
+          8788.26152924716
+        ],
+        "length": [
+          40.51255302406552,
+          49.63834416923772
+        ],
+        "live": [
+          2905,
+          2905
+        ],
+        "files": [
+          [
+            84721664,
+            16781312
+          ],
+          [
+            84725760,
+            16781312
+          ]
+        ],
+        "io": [
+          {
+            "index_read": 3669,
+            "index_write": 3072,
+            "kv_read": 4144,
+            "kv_write": 384
+          },
+          {
+            "index_read": 3670,
+            "index_write": 3072,
+            "kv_read": 4149,
+            "kv_write": 384
+          }
+        ],
+        "state": [
+          {
+            "VmHWM": 1773104,
+            "VmRSS": 1773104,
+            "RssAnon": 1201712,
+            "RssFile": 570876,
+            "read_bytes": 94486528,
+            "write_bytes": 149618688,
+            "allocated": 132390400,
+            "reserved": 329252864,
+            "peak": 187834880
+          },
+          {
+            "VmHWM": 1761868,
+            "VmRSS": 1761868,
+            "RssAnon": 1189624,
+            "RssFile": 571728,
+            "read_bytes": 94531584,
+            "write_bytes": 149614592,
+            "allocated": 130842624,
+            "reserved": 312475648,
+            "peak": 192578048
+          }
+        ]
+      },
+      "32768": {
+        "n": 24,
+        "total": 448,
+        "exact": [
+          24,
+          24
+        ],
+        "predictions_changed": 0,
+        "changed_cases": 0,
+        "gained": 0,
+        "lost": 0,
+        "page_hits": [
+          448,
+          448
+        ],
+        "page_hit_changes": 0,
+        "fill": [
+          2211.9095648747193,
+          8391.87155662903
+        ],
+        "length": [
+          39.44599618733922,
+          50.011545846881994
+        ],
+        "live": [
+          4416,
+          4416
+        ],
+        "files": [
+          [
+            155000832,
+            33558528
+          ],
+          [
+            154996736,
+            33558528
+          ]
+        ],
+        "io": [
+          {
+            "index_read": 4159,
+            "index_write": 3072,
+            "kv_read": 5033,
+            "kv_write": 384
+          },
+          {
+            "index_read": 4159,
+            "index_write": 3072,
+            "kv_read": 5032,
+            "kv_write": 384
+          }
+        ],
+        "state": [
+          {
+            "VmHWM": 1803220,
+            "VmRSS": 1803220,
+            "RssAnon": 1231828,
+            "RssFile": 570876,
+            "read_bytes": 188694528,
+            "write_bytes": 299323392,
+            "allocated": 133963776,
+            "reserved": 329252864,
+            "peak": 192837632
+          },
+          {
+            "VmHWM": 1784772,
+            "VmRSS": 1784772,
+            "RssAnon": 1212528,
+            "RssFile": 571728,
+            "read_bytes": 188731392,
+            "write_bytes": 299315200,
+            "allocated": 132414464,
+            "reserved": 312475648,
+            "peak": 198019072
+          }
+        ]
+      },
+      "65536": {
+        "n": 24,
+        "total": 448,
+        "exact": [
+          24,
+          24
+        ],
+        "predictions_changed": 0,
+        "changed_cases": 0,
+        "gained": 0,
+        "lost": 0,
+        "page_hits": [
+          448,
+          448
+        ],
+        "page_hit_changes": 0,
+        "fill": [
+          2118.2967676102217,
+          8230.653956269534
+        ],
+        "length": [
+          38.41756323037759,
+          48.738584522292776
+        ],
+        "live": [
+          6717,
+          6717
+        ],
+        "files": [
+          [
+            286093312,
+            67112960
+          ],
+          [
+            286072832,
+            67112960
+          ]
+        ],
+        "io": [
+          {
+            "index_read": 5123,
+            "index_write": 3072,
+            "kv_read": 5734,
+            "kv_write": 384
+          },
+          {
+            "index_read": 5124,
+            "index_write": 3072,
+            "kv_read": 5737,
+            "kv_write": 384
+          }
+        ],
+        "state": [
+          {
+            "VmHWM": 1864824,
+            "VmRSS": 1864824,
+            "RssAnon": 1293368,
+            "RssFile": 570940,
+            "read_bytes": 361197568,
+            "write_bytes": 598712320,
+            "allocated": 136364544,
+            "reserved": 329252864,
+            "peak": 198056448
+          },
+          {
+            "VmHWM": 1827076,
+            "VmRSS": 1827076,
+            "RssAnon": 1254768,
+            "RssFile": 571792,
+            "read_bytes": 361254912,
+            "write_bytes": 598704128,
+            "allocated": 134812672,
+            "reserved": 312475648,
+            "peak": 205643264
+          }
+        ]
+      },
+      "131072": {
+        "n": 24,
+        "total": 448,
+        "exact": [
+          24,
+          24
+        ],
+        "predictions_changed": 0,
+        "changed_cases": 0,
+        "gained": 0,
+        "lost": 0,
+        "page_hits": [
+          448,
+          448
+        ],
+        "page_hit_changes": 0,
+        "fill": [
+          2061.201276384686,
+          7971.180128201067
+        ],
+        "length": [
+          37.29343522310629,
+          48.88196903717532
+        ],
+        "live": [
+          8714,
+          8714
+        ],
+        "files": [
+          [
+            518782976,
+            134221824
+          ],
+          [
+            518791168,
+            134221824
+          ]
+        ],
+        "io": [
+          {
+            "index_read": 6385,
+            "index_write": 3072,
+            "kv_read": 6007,
+            "kv_write": 384
+          },
+          {
+            "index_read": 6385,
+            "index_write": 3072,
+            "kv_read": 6009,
+            "kv_write": 384
+          }
+        ],
+        "state": [
+          {
+            "VmHWM": 1889168,
+            "VmRSS": 1889168,
+            "RssAnon": 1317584,
+            "RssFile": 571068,
+            "read_bytes": 703385600,
+            "write_bytes": 1197936640,
+            "allocated": 139463168,
+            "reserved": 329252864,
+            "peak": 204353536
+          },
+          {
+            "VmHWM": 1872708,
+            "VmRSS": 1872708,
+            "RssAnon": 1300272,
+            "RssFile": 571920,
+            "read_bytes": 703459328,
+            "write_bytes": 1197936640,
+            "allocated": 136884224,
+            "reserved": 312475648,
+            "peak": 211228160
+          }
+        ]
+      },
+      "262144": {
+        "n": 24,
+        "total": 448,
+        "exact": [
+          23,
+          23
+        ],
+        "predictions_changed": 0,
+        "changed_cases": 0,
+        "gained": 0,
+        "lost": 0,
+        "page_hits": [
+          448,
+          448
+        ],
+        "page_hit_changes": 0,
+        "fill": [
+          2004.3438535608389,
+          8043.102179727932
+        ],
+        "length": [
+          36.78887886921935,
+          47.36604003137214
+        ],
+        "live": [
+          11013,
+          11013
+        ],
+        "files": [
+          [
+            823463936,
+            268439552
+          ],
+          [
+            823472128,
+            268439552
+          ]
+        ],
+        "io": [
+          {
+            "index_read": 7917,
+            "index_write": 3072,
+            "kv_read": 6115,
+            "kv_write": 384
+          },
+          {
+            "index_read": 7917,
+            "index_write": 3072,
+            "kv_read": 6115,
+            "kv_write": 384
+          }
+        ],
+        "state": [
+          {
+            "VmHWM": 1897284,
+            "VmRSS": 1897284,
+            "RssAnon": 1325444,
+            "RssFile": 571324,
+            "read_bytes": 1507889152,
+            "write_bytes": 2394173440,
+            "allocated": 140831232,
+            "reserved": 329252864,
+            "peak": 209496576
+          },
+          {
+            "VmHWM": 1988300,
+            "VmRSS": 1988300,
+            "RssAnon": 1415608,
+            "RssFile": 572176,
+            "read_bytes": 1507954688,
+            "write_bytes": 2394165248,
+            "allocated": 139275264,
+            "reserved": 312475648,
+            "peak": 218241536
+          }
+        ]
+      },
+      "524288": {
+        "n": 24,
+        "total": 448,
+        "exact": [
+          19,
+          19
+        ],
+        "predictions_changed": 0,
+        "changed_cases": 0,
+        "gained": 0,
+        "lost": 0,
+        "page_hits": [
+          445,
+          445
+        ],
+        "page_hit_changes": 0,
+        "fill": [
+          1985.8529093290274,
+          8282.440269122957
+        ],
+        "length": [
+          36.17790695123485,
+          47.552787127840716
+        ],
+        "live": [
+          12880,
+          12880
+        ],
+        "files": [
+          [
+            1018118144,
+            536875008
+          ],
+          [
+            1018130432,
+            536875008
+          ]
+        ],
+        "io": [
+          {
+            "index_read": 9060,
+            "index_write": 3072,
+            "kv_read": 6140,
+            "kv_write": 384
+          },
+          {
+            "index_read": 9060,
+            "index_write": 3072,
+            "kv_read": 6140,
+            "kv_write": 384
+          }
+        ],
+        "state": [
+          {
+            "VmHWM": 1899288,
+            "VmRSS": 1899288,
+            "RssAnon": 1326936,
+            "RssFile": 571836,
+            "read_bytes": 3488456704,
+            "write_bytes": 4787884032,
+            "allocated": 142775808,
+            "reserved": 329252864,
+            "peak": 214443520
+          },
+          {
+            "VmHWM": 2164828,
+            "VmRSS": 2164828,
+            "RssAnon": 1591624,
+            "RssFile": 572688,
+            "read_bytes": 3488538624,
+            "write_bytes": 4787896320,
+            "allocated": 141218304,
+            "reserved": 312475648,
+            "peak": 224163328
+          }
+        ]
+      },
+      "1048576": {
+        "n": 24,
+        "total": 448,
+        "exact": [
+          23,
+          23
+        ],
+        "predictions_changed": 0,
+        "changed_cases": 0,
+        "gained": 0,
+        "lost": 0,
+        "page_hits": [
+          447,
+          447
+        ],
+        "page_hit_changes": 0,
+        "fill": [
+          1936.698251757587,
+          8254.217836538412
+        ],
+        "length": [
+          36.11379748033421,
+          46.082424113189695
+        ],
+        "live": [
+          14625,
+          14625
+        ],
+        "files": [
+          [
+            1051086848,
+            1073745920
+          ],
+          [
+            1051090944,
+            1073745920
+          ]
+        ],
+        "io": [
+          {
+            "index_read": 9198,
+            "index_write": 3072,
+            "kv_read": 6144,
+            "kv_write": 384
+          },
+          {
+            "index_read": 9198,
+            "index_write": 3072,
+            "kv_read": 6144,
+            "kv_write": 384
+          }
+        ],
+        "state": [
+          {
+            "VmHWM": 1911404,
+            "VmRSS": 1911404,
+            "RssAnon": 1338028,
+            "RssFile": 572860,
+            "read_bytes": 7755362304,
+            "write_bytes": 9574346752,
+            "allocated": 144590848,
+            "reserved": 329252864,
+            "peak": 219105280
+          },
+          {
+            "VmHWM": 2259200,
+            "VmRSS": 2175336,
+            "RssAnon": 1601108,
+            "RssFile": 573712,
+            "read_bytes": 7755452416,
+            "write_bytes": 9574359040,
+            "allocated": 143031296,
+            "reserved": 312475648,
+            "peak": 230103040
+          }
+        ]
+      }
+    },
+    "elapsed": [
+      847.0086212269962,
+      381.5445656552911
+    ]
+  },
+  "free": {
+    "n": 128,
+    "total": 3328,
+    "exact": [
+      124,
+      124
+    ],
+    "predictions_changed": 0,
+    "changed_cases": 0,
+    "gained": 0,
+    "lost": 0,
+    "page_hits": [
+      3264,
+      3264
+    ],
+    "page_hit_changes": 0,
+    "digest": "7bea64a8a6ef8512c88b328534c1f17ae505763118b21763d8a46a453895ed89",
+    "elapsed": [
+      754.88,
+      212.19
+    ]
+  },
+  "paired": {
+    "8192": {
+      "ref": {
+        "fill": 2328.6517466007253,
+        "tps": 41.403788224981064,
+        "p95": 25.047445204108953,
+        "top": 0,
+        "pages": 0,
+        "max": 0.0,
+        "logit_mae": 0.0,
+        "nll": 4.997959613800049,
+        "correct": 76,
+        "ms": [
+          8.833268846501596,
+          11.580332800804172,
+          0.014023033145349473,
+          3.6165533383609727,
+          24.04417801881209,
+          3.339937422424555,
+          0.0
+        ]
+      },
+      "base": {
+        "fill": 8363.61502521736,
+        "tps": 51.26138381545707,
+        "p95": 20.753714255988598,
+        "top": 3,
+        "pages": 1,
+        "max": 0.125,
+        "logit_mae": 0.010820263996720314,
+        "nll": 4.997403144836426,
+        "correct": 76,
+        "ms": [
+          7.47206735832151,
+          8.347839291673154,
+          0.0208355049835518,
+          3.5508479486452416,
+          19.391590103623457,
+          3.3953669626498595,
+          0.006077432772144675
+        ]
+      },
+      "window": {
+        "fill": 8195.11990289621,
+        "tps": 49.82068636777606,
+        "p95": 21.37110522016883,
+        "top": 3,
+        "pages": 1,
+        "max": 0.125,
+        "logit_mae": 0.011694804765284061,
+        "nll": 4.9967241287231445,
+        "correct": 76,
+        "ms": [
+          7.793075361405499,
+          8.327868185006082,
+          0.01480898936279118,
+          3.8126075523905456,
+          19.948360088164918,
+          3.39148253260646,
+          0.0
+        ]
+      }
+    },
+    "32768": {
+      "ref": {
+        "fill": 2187.8147366164503,
+        "tps": 39.78196139638632,
+        "p95": 26.314893271774054,
+        "top": 1,
+        "pages": 0,
+        "max": 0.0625,
+        "logit_mae": 0.0030222206842154264,
+        "nll": 6.016934633255005,
+        "correct": 76,
+        "ms": [
+          9.874485316686332,
+          11.534550525539089,
+          0.012571596016641706,
+          3.6040442719240673,
+          25.02565171016613,
+          3.4672150286496617,
+          0.0
+        ]
+      },
+      "base": {
+        "fill": 8100.663562140608,
+        "tps": 47.96910135319848,
+        "p95": 21.952315233647823,
+        "top": 1,
+        "pages": 5,
+        "max": 0.2265625,
+        "logit_mae": 0.014747612178325653,
+        "nll": 6.016489028930664,
+        "correct": 76,
+        "ms": [
+          7.996741551323794,
+          8.904674599762075,
+          0.015359357348643243,
+          3.8081515667727217,
+          20.724927075207233,
+          3.4037669393001124,
+          0.0
+        ]
+      },
+      "window": {
+        "fill": 8048.48047811218,
+        "tps": 48.200416557841464,
+        "p95": 21.729689091444016,
+        "top": 1,
+        "pages": 5,
+        "max": 0.2265625,
+        "logit_mae": 0.014695609919726849,
+        "nll": 6.0164899826049805,
+        "correct": 76,
+        "ms": [
+          8.112817879009526,
+          8.582271002524067,
+          0.015793564671184868,
+          3.9089382407837547,
+          20.619820686988533,
+          3.494939119264018,
+          0.0
+        ]
+      }
+    }
+  },
+  "preliminary": {
+    "n": 192,
+    "total": 3584,
+    "exact": [
+      184,
+      184
+    ],
+    "predictions_changed": 0,
+    "changed_cases": 0,
+    "gained": 0,
+    "lost": 0,
+    "page_hits": [
+      3580,
+      3580
+    ],
+    "page_hit_changes": 0,
+    "digest": "21a0982ed3d6a867d653790ff5574f38110cd9ccf5cf8be92c0f6458ee786047",
+    "lengths": {
+      "8192": {
+        "n": 24,
+        "total": 448,
+        "exact": [
+          24,
+          24
+        ],
+        "predictions_changed": 0,
+        "changed_cases": 0,
+        "gained": 0,
+        "lost": 0,
+        "page_hits": [
+          448,
+          448
+        ],
+        "page_hit_changes": 0,
+        "fill": [
+          1484.8578447472153,
+          3230.1647179712095
+        ],
+        "length": [
+          41.99871991058419,
+          49.46108667382831
+        ],
+        "live": [
+          1776,
+          1776
+        ],
+        "files": [
+          [
+            46460928,
+            8388608
+          ],
+          [
+            46473216,
+            8388608
+          ]
+        ],
+        "io": [
+          {
+            "index_read": 3112,
+            "index_write": 3072,
+            "kv_read": 3014,
+            "kv_write": 384
+          },
+          {
+            "index_read": 3111,
+            "index_write": 3072,
+            "kv_read": 3016,
+            "kv_write": 384
+          }
+        ],
+        "state": [
+          {
+            "VmHWM": 1753964,
+            "VmRSS": 1753964,
+            "RssAnon": 1182572,
+            "RssFile": 570876,
+            "read_bytes": 39849984,
+            "write_bytes": 74575872,
+            "allocated": 131214336,
+            "reserved": 278921216,
+            "peak": 181076992
+          },
+          {
+            "VmHWM": 1721644,
+            "VmRSS": 1721644,
+            "RssAnon": 1149420,
+            "RssFile": 571708,
+            "read_bytes": 39854080,
+            "write_bytes": 74567680,
+            "allocated": 129668096,
+            "reserved": 314572800,
+            "peak": 177633280
+          }
+        ]
+      },
+      "16384": {
+        "n": 24,
+        "total": 448,
+        "exact": [
+          23,
+          23
+        ],
+        "predictions_changed": 0,
+        "changed_cases": 0,
+        "gained": 0,
+        "lost": 0,
+        "page_hits": [
+          448,
+          448
+        ],
+        "page_hit_changes": 0,
+        "fill": [
+          2291.2347789559003,
+          8150.712150521961
+        ],
+        "length": [
+          40.51255302406552,
+          51.13282743165566
+        ],
+        "live": [
+          2905,
+          2905
+        ],
+        "files": [
+          [
+            84721664,
+            16781312
+          ],
+          [
+            84754432,
+            16777216
+          ]
+        ],
+        "io": [
+          {
+            "index_read": 3669,
+            "index_write": 3072,
+            "kv_read": 4144,
+            "kv_write": 384
+          },
+          {
+            "index_read": 3670,
+            "index_write": 3072,
+            "kv_read": 4149,
+            "kv_write": 384
+          }
+        ],
+        "state": [
+          {
+            "VmHWM": 1773104,
+            "VmRSS": 1773104,
+            "RssAnon": 1201712,
+            "RssFile": 570876,
+            "read_bytes": 94486528,
+            "write_bytes": 149618688,
+            "allocated": 132390400,
+            "reserved": 329252864,
+            "peak": 187834880
+          },
+          {
+            "VmHWM": 1735500,
+            "VmRSS": 1735500,
+            "RssAnon": 1163276,
+            "RssFile": 571708,
+            "read_bytes": 94519296,
+            "write_bytes": 149614592,
+            "allocated": 130842624,
+            "reserved": 314572800,
+            "peak": 192578048
+          }
+        ]
+      },
+      "32768": {
+        "n": 24,
+        "total": 448,
+        "exact": [
+          24,
+          24
+        ],
+        "predictions_changed": 0,
+        "changed_cases": 0,
+        "gained": 0,
+        "lost": 0,
+        "page_hits": [
+          448,
+          448
+        ],
+        "page_hit_changes": 0,
+        "fill": [
+          2211.9095648747193,
+          8201.533728462402
+        ],
+        "length": [
+          39.44599618733922,
+          50.96683865785517
+        ],
+        "live": [
+          4416,
+          4416
+        ],
+        "files": [
+          [
+            155000832,
+            33558528
+          ],
+          [
+            155004928,
+            33558528
+          ]
+        ],
+        "io": [
+          {
+            "index_read": 4159,
+            "index_write": 3072,
+            "kv_read": 5033,
+            "kv_write": 384
+          },
+          {
+            "index_read": 4159,
+            "index_write": 3072,
+            "kv_read": 5032,
+            "kv_write": 384
+          }
+        ],
+        "state": [
+          {
+            "VmHWM": 1803220,
+            "VmRSS": 1803220,
+            "RssAnon": 1231828,
+            "RssFile": 570876,
+            "read_bytes": 188694528,
+            "write_bytes": 299323392,
+            "allocated": 133963776,
+            "reserved": 329252864,
+            "peak": 192837632
+          },
+          {
+            "VmHWM": 1756112,
+            "VmRSS": 1756112,
+            "RssAnon": 1183888,
+            "RssFile": 571708,
+            "read_bytes": 188719104,
+            "write_bytes": 299315200,
+            "allocated": 132414464,
+            "reserved": 314572800,
+            "peak": 198019072
+          }
+        ]
+      },
+      "65536": {
+        "n": 24,
+        "total": 448,
+        "exact": [
+          24,
+          24
+        ],
+        "predictions_changed": 0,
+        "changed_cases": 0,
+        "gained": 0,
+        "lost": 0,
+        "page_hits": [
+          448,
+          448
+        ],
+        "page_hit_changes": 0,
+        "fill": [
+          2118.2967676102217,
+          8058.738725244037
+        ],
+        "length": [
+          38.41756323037759,
+          49.67133726973206
+        ],
+        "live": [
+          6717,
+          6717
+        ],
+        "files": [
+          [
+            286093312,
+            67112960
+          ],
+          [
+            286085120,
+            67112960
+          ]
+        ],
+        "io": [
+          {
+            "index_read": 5123,
+            "index_write": 3072,
+            "kv_read": 5734,
+            "kv_write": 384
+          },
+          {
+            "index_read": 5124,
+            "index_write": 3072,
+            "kv_read": 5737,
+            "kv_write": 384
+          }
+        ],
+        "state": [
+          {
+            "VmHWM": 1864824,
+            "VmRSS": 1864824,
+            "RssAnon": 1293368,
+            "RssFile": 570940,
+            "read_bytes": 361197568,
+            "write_bytes": 598712320,
+            "allocated": 136364544,
+            "reserved": 329252864,
+            "peak": 198056448
+          },
+          {
+            "VmHWM": 1792752,
+            "VmRSS": 1792752,
+            "RssAnon": 1220464,
+            "RssFile": 571772,
+            "read_bytes": 361242624,
+            "write_bytes": 598704128,
+            "allocated": 134812672,
+            "reserved": 314572800,
+            "peak": 205643264
+          }
+        ]
+      },
+      "131072": {
+        "n": 24,
+        "total": 448,
+        "exact": [
+          24,
+          24
+        ],
+        "predictions_changed": 0,
+        "changed_cases": 0,
+        "gained": 0,
+        "lost": 0,
+        "page_hits": [
+          448,
+          448
+        ],
+        "page_hit_changes": 0,
+        "fill": [
+          2061.201276384686,
+          8207.053117765941
+        ],
+        "length": [
+          37.29343522310629,
+          50.723323510564086
+        ],
+        "live": [
+          8714,
+          8714
+        ],
+        "files": [
+          [
+            518782976,
+            134221824
+          ],
+          [
+            518803456,
+            134221824
+          ]
+        ],
+        "io": [
+          {
+            "index_read": 6385,
+            "index_write": 3072,
+            "kv_read": 6007,
+            "kv_write": 384
+          },
+          {
+            "index_read": 6385,
+            "index_write": 3072,
+            "kv_read": 6009,
+            "kv_write": 384
+          }
+        ],
+        "state": [
+          {
+            "VmHWM": 1889168,
+            "VmRSS": 1889168,
+            "RssAnon": 1317584,
+            "RssFile": 571068,
+            "read_bytes": 703385600,
+            "write_bytes": 1197936640,
+            "allocated": 139463168,
+            "reserved": 329252864,
+            "peak": 204353536
+          },
+          {
+            "VmHWM": 1838152,
+            "VmRSS": 1838152,
+            "RssAnon": 1265736,
+            "RssFile": 571900,
+            "read_bytes": 703447040,
+            "write_bytes": 1197936640,
+            "allocated": 136884224,
+            "reserved": 314572800,
+            "peak": 211228160
+          }
+        ]
+      },
+      "262144": {
+        "n": 24,
+        "total": 448,
+        "exact": [
+          23,
+          23
+        ],
+        "predictions_changed": 0,
+        "changed_cases": 0,
+        "gained": 0,
+        "lost": 0,
+        "page_hits": [
+          448,
+          448
+        ],
+        "page_hit_changes": 0,
+        "fill": [
+          2004.3438535608389,
+          8135.69677439087
+        ],
+        "length": [
+          36.78887886921935,
+          49.04956716401991
+        ],
+        "live": [
+          11013,
+          11013
+        ],
+        "files": [
+          [
+            823463936,
+            268439552
+          ],
+          [
+            823480320,
+            268439552
+          ]
+        ],
+        "io": [
+          {
+            "index_read": 7917,
+            "index_write": 3072,
+            "kv_read": 6115,
+            "kv_write": 384
+          },
+          {
+            "index_read": 7917,
+            "index_write": 3072,
+            "kv_read": 6115,
+            "kv_write": 384
+          }
+        ],
+        "state": [
+          {
+            "VmHWM": 1897284,
+            "VmRSS": 1897284,
+            "RssAnon": 1325444,
+            "RssFile": 571324,
+            "read_bytes": 1507889152,
+            "write_bytes": 2394173440,
+            "allocated": 140831232,
+            "reserved": 329252864,
+            "peak": 209496576
+          },
+          {
+            "VmHWM": 1916112,
+            "VmRSS": 1916112,
+            "RssAnon": 1343440,
+            "RssFile": 572156,
+            "read_bytes": 1507942400,
+            "write_bytes": 2394165248,
+            "allocated": 139275264,
+            "reserved": 314572800,
+            "peak": 218241536
+          }
+        ]
+      },
+      "524288": {
+        "n": 24,
+        "total": 448,
+        "exact": [
+          19,
+          19
+        ],
+        "predictions_changed": 0,
+        "changed_cases": 0,
+        "gained": 0,
+        "lost": 0,
+        "page_hits": [
+          445,
+          445
+        ],
+        "page_hit_changes": 0,
+        "fill": [
+          1985.8529093290274,
+          8166.51060839317
+        ],
+        "length": [
+          36.17790695123485,
+          48.5529406134995
+        ],
+        "live": [
+          12880,
+          12880
+        ],
+        "files": [
+          [
+            1018118144,
+            536875008
+          ],
+          [
+            1018138624,
+            536875008
+          ]
+        ],
+        "io": [
+          {
+            "index_read": 9060,
+            "index_write": 3072,
+            "kv_read": 6140,
+            "kv_write": 384
+          },
+          {
+            "index_read": 9060,
+            "index_write": 3072,
+            "kv_read": 6140,
+            "kv_write": 384
+          }
+        ],
+        "state": [
+          {
+            "VmHWM": 1899288,
+            "VmRSS": 1899288,
+            "RssAnon": 1326936,
+            "RssFile": 571836,
+            "read_bytes": 3488456704,
+            "write_bytes": 4787884032,
+            "allocated": 142775808,
+            "reserved": 329252864,
+            "peak": 214443520
+          },
+          {
+            "VmHWM": 2049660,
+            "VmRSS": 2049660,
+            "RssAnon": 1476476,
+            "RssFile": 572668,
+            "read_bytes": 3488526336,
+            "write_bytes": 4787896320,
+            "allocated": 141218304,
+            "reserved": 314572800,
+            "peak": 224163328
+          }
+        ]
+      },
+      "1048576": {
+        "n": 24,
+        "total": 448,
+        "exact": [
+          23,
+          23
+        ],
+        "predictions_changed": 0,
+        "changed_cases": 0,
+        "gained": 0,
+        "lost": 0,
+        "page_hits": [
+          447,
+          447
+        ],
+        "page_hit_changes": 0,
+        "fill": [
+          1936.698251757587,
+          7918.477324804309
+        ],
+        "length": [
+          36.11379748033421,
+          47.84252064953078
+        ],
+        "live": [
+          14625,
+          14625
+        ],
+        "files": [
+          [
+            1051086848,
+            1073745920
+          ],
+          [
+            1051099136,
+            1073745920
+          ]
+        ],
+        "io": [
+          {
+            "index_read": 9198,
+            "index_write": 3072,
+            "kv_read": 6144,
+            "kv_write": 384
+          },
+          {
+            "index_read": 9198,
+            "index_write": 3072,
+            "kv_read": 6144,
+            "kv_write": 384
+          }
+        ],
+        "state": [
+          {
+            "VmHWM": 1911404,
+            "VmRSS": 1911404,
+            "RssAnon": 1338028,
+            "RssFile": 572860,
+            "read_bytes": 7755362304,
+            "write_bytes": 9574346752,
+            "allocated": 144590848,
+            "reserved": 329252864,
+            "peak": 219105280
+          },
+          {
+            "VmHWM": 2193632,
+            "VmRSS": 2058596,
+            "RssAnon": 1484388,
+            "RssFile": 573692,
+            "read_bytes": 7755440128,
+            "write_bytes": 9574359040,
+            "allocated": 143031296,
+            "reserved": 314572800,
+            "peak": 230103040
+          }
+        ]
+      }
+    },
+    "elapsed": [
+      847.0086212269962,
+      377.704483974725
+    ]
+  },
+  "first_free": {
+    "n": 128,
+    "total": 3328,
+    "exact": [
+      124,
+      124
+    ],
+    "predictions_changed": 0,
+    "changed_cases": 0,
+    "gained": 0,
+    "lost": 0,
+    "page_hits": [
+      3264,
+      3264
+    ],
+    "page_hit_changes": 0,
+    "digest": "7bea64a8a6ef8512c88b328534c1f17ae505763118b21763d8a46a453895ed89",
+    "elapsed": [
+      754.88,
+      371.95
+    ]
+  }
+}

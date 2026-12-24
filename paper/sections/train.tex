@@ -1,0 +1,60 @@
+\section{Long-Sequence Backpropagation}
+\label{app:train}
+\begin{center}
+\tabsetup
+\captionof{table}{\textbf{Complete training updates on matched book sequences.} The ratio divides Folio throughput by full-attention throughput. Peaks count active device tensors. History counts Folio's archived rows in host memory.}
+\label{tab:trainpair}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrrrr@{}}
+\toprule
+ & \multicolumn{3}{c}{Training throughput (tokens/s)} & \multicolumn{2}{c}{Peak (GiB)} & History (GiB)\\
+\cmidrule(lr){2-4}\cmidrule(lr){5-6}
+Length & Full & Folio & Ratio & Full & Folio & Folio\\
+\midrule
+32k & 66,225 & 43,918 & 0.66 & 4.15 & 3.55 & 0.05\\
+64k & 40,414 & 42,763 & 1.06 & 7.45 & 4.47 & 0.32\\
+128k & 22,173 & 40,409 & 1.82 & 14.07 & 5.27 & 0.86\\
+256k & 11,121 & 37,946 & 3.41 & 27.40 & 6.14 & 1.92\\
+512k & 5,420 & 36,215 & 6.68 & 13.78 & 7.40 & 4.05\\
+768k & 3,629 & 35,331 & 9.74 & 20.32 & 7.97 & 6.19\\
+1M & 2,666 & 33,655 & 12.62 & 26.85 & 8.70 & 8.33\\
+\bottomrule
+\end{tabular*}
+\end{center}
+
+\noindent\textbf{Throughput protocol.}
+At each length we reload Folio-Mixed and the full-attention model from Table~\ref{tab:stack}. Both models use BF16, $L-1$ targets per sequence, a tiled vocabulary loss and fused AdamW. We check input hashes for all 28 updates. We divide $3L$ by the time of the three updates after warm-up and report peak allocation over all four. Each run uses one 910B3. We pair archived Folio runs with new full-attention measurements by input digest.
+
+\noindent\textbf{Full attention.}
+Each 8k query tile attends to the entire prefix through its end with a causal mask. We center the Split-Horizon factors within each tile and use fused attention for forward and backward, accumulating key and value gradients in FP32. At 512k we switch to replaying projections and feed-forward layers while retaining attention outputs and softmax statistics. The peak is 27.40\,GiB at 256k with retained projections and 13.78\,GiB at 512k with replay. At 8k and 16k the parameter gradient cosine against the original 512-query implementation exceeds 0.99998. At all seven lengths a uniform-score probe gives zero future gradient for the first query in the final tile. Every visible value receives a gradient.
+
+\noindent\textbf{Ordering historical gradients.}
+Let $K_i$ denote the KV rows produced by chunk $i$ and $G_{ji}$ the gather of those rows used in chunk $j$. The contribution of later reads to $K_i$ is
+\[
+ \overline K_i^{\mathrm{remote}}=
+ \sum_{j>i} G_{ji}^{\mathsf T}\,\overline{(G_{ji}K_i)} .
+\]
+We scatter each gradient to its source as soon as the reader finishes backward. Reverse traversal lets the host accumulate it while earlier layers of the same chunk run.
+
+\begin{center}
+\captionof{table}{Folio schedules at 128k with four 32k chunks. Retention uses the resident Folio graph as the baseline.}
+\tabsetup
+\begin{tabular*}{.9\linewidth}{@{\extracolsep{\fill}}lrrr@{}}
+\toprule
+Training schedule & Peak (GiB) & Tokens/s & Throughput retained\\
+\midrule
+Resident graph & 29.32 & 51,629 & 100.00\%\\
+Compact offload & 7.32 & 37,902 & 73.41\%\\
+Replay & 14.49 & 40,249 & 77.96\%\\
+Replay and batched offload & 8.67 & 42,860 & 83.01\%\\
+\bottomrule
+\end{tabular*}
+\end{center}
+
+\noindent\textbf{Folio replay.}
+Folio streams 32k chunks. Of $n$ chunks, only the first $n-1$ need replay. Reusing the input-derived Ledger layout raises throughput at 1M from 29,084 to 33,655 tokens/s. All 8,388,608 page slots agree on the first update and the gradient cosine exceeds 0.99999999. In a separate run, early scatter raises throughput from 32,703 to 33,324 tokens/s. The host process group peaks at 36.07\,GiB. Device memory peaks at 12.41\,GiB reserved and 8.70\,GiB active.
+
+\noindent\textbf{Cross-chunk gradients.}
+With loss only on the last of eight chunks at 32k, gradient cosine against the resident graph is 0.999995. Cutting cross-chunk gradients lowers it to 0.675683 at identical forward loss.
+
+\noindent\textbf{Training storage.}
+The sweep uses host memory. The average live Ledger set grows from 2,804 rows at 32k to 11,604 at 1M. In a separate 64k run with 16k chunks, replacing host storage with direct file I/O increases step time from 2.60 to 6.40\,s with identical page choices and a gradient cosine of 0.99999992.

@@ -1,0 +1,29 @@
+\section{Addressing and Ranking}
+\label{app:width}
+Each six-layer model trains on 115,507,200 tokens in 14,100 updates. Mixed ranking combines widths eight, six and four. Fixed ranking uses eight alone. Local variants remove the one- and two-token subchannels. Sharing the projection halves each record to 128 bytes.
+
+\begin{table}[!ht]
+\caption{Exact successes by address and score width. The 1M subset covers the last 24 stream passages.}
+\label{tab:ab}
+\tabsetup
+\begin{tabular*}{.98\linewidth}{@{\extracolsep{\fill}}llrrrrrr@{}}
+\toprule
+Address & Ranking & Paired & Greedy & Copy 64 & Stream & 1M subset & PPL\\
+ & & /768 & /128 & /1,024 & /192 & /24 & \\
+\midrule
+Separate 8, 6, 4 & Mixed & 729 & 124 & 997 & 187 & 23 & 254.98\\
+2 & Mixed & 654 & 97 & 723 & 78 & 1 & 227.82\\
+3 & Mixed & 686 & 122 & 996 & 170 & 12 & 243.96\\
+4 & Mixed & 726 & 124 & 1,006 & 184 & 23 & 248.51\\
+8 & Mixed & 398 & 72 & 995 & 139 & 18 & 225.85\\
+\midrule
+2 & Local 2 & 562 & 91 & 740 & 76 & 1 & 246.39\\
+3 & Local 3 & 679 & 115 & 1,003 & 154 & 6 & 259.18\\
+4 & Local 4 & 727 & 122 & 998 & 170 & 15 & 265.52\\
+4 & Fixed 8 & 698 & 122 & 1,004 & 186 & 23 & 253.24\\
+4 & Shared projection & 652 & 118 & 926 & 179 & 21 & 282.05\\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+Each of 128 held-out texts contributes one pair at each prompt width from five to ten. Separate greedy tests use 64 texts at widths six and ten and feed predictions back for 8, 16, 32 or 48 steps. The stream supplies the correct history and tests 24 new passages at each doubling from 8k to 1M. PPL uses 49,152 text labels after mixed training.

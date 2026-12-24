@@ -1,0 +1,15 @@
+arm,task,sources,split,right,n,candidate,delivered,delivered_wrong,percent
+identity,update,2,train,1984,2048,2048,2048,64,96.875
+identity,update,2,held,1951,2048,2048,2048,97,95.264
+identity,update,2,long,1924,2048,2048,2048,124,93.945
+identity,many,5,train,1940,2048,2048,0,0,94.727
+identity,many,5,held,1974,2048,2048,0,0,96.387
+identity,many,5,long,1800,2048,2048,0,0,87.891
+identity,isolated_update,2,held,39,64,64,64,25,60.938
+double,update,2,train,1702,2048,2048,2048,346,83.105
+double,update,2,held,1414,2048,2048,2048,634,69.043
+double,update,2,long,1301,2048,2048,2048,747,63.525
+double,many,5,train,789,2048,2048,0,0,38.525
+double,many,5,held,769,2048,2048,0,0,37.549
+double,many,5,long,995,2048,2048,0,0,48.584
+double,isolated_update,2,held,44,64,64,64,20,68.75

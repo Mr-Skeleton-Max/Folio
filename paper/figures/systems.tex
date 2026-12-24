@@ -1,0 +1,5 @@
+\begin{center}
+\centering\includegraphics[width=\linewidth]{figures/systems.pdf}
+\captionof{figure}{\textbf{Twelve layers on one Ascend 910B3 per run.} (a) Decode rate on 256 common book inputs per length. (b) Peak active tensors through each length, on a log scale. Folio-Joint stores the index and KV on SSD. (c) Three timed updates per length, including backward, clipping, AdamW and synchronization. Full attention uses fused forward and backward kernels. Folio-Mixed replays 32k chunks from host RAM.}
+\label{fig:systems}
+\end{center}

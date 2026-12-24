@@ -1,0 +1,18 @@
+\section{Folio}
+\label{sec:method}
+Each six-layer block can revisit the source at every step (Figure~\ref{fig:block}). Two addresses replace a history scan. Layers 1--2 initiate lookup so that SSD access overlaps layers 3--5. In layer 6 a dedicated head carries token content to the output, and a residual path passes the first block's result to the next.
+
+\subsection{Two Addresses for One Occurrence}
+The phrase \emph{the parcel arrived at} may precede \emph{dawn} or \emph{noon}. We index each occurrence by the phrase and by its context.
+
+\textbf{Content address.} For token $x_t$ with embedding $e_t$, we project $e_{t-3:t}$ to a normalized 96-dimensional vector. Insertion and lookup use the same learned projection, quantizer and hash into 81,920 buckets.
+
+\textbf{State address.} For occurrences $i_1<i_2<\cdots$ of a token type, let $v_j$ be a unit vector computed from the seven positions preceding $i_j$. Each type maintains four estimates of this context and a vector $h$ with a learned write gate,
+\begin{align}
+M_{j,r}&=(1-\beta_r)M_{j-1,r}+\beta_r v_j,\\
+w_j&=\sigma(g(v_j,M_{j-1})),\\
+h_j&=(1-w_j)h_{j-1}+w_jv_j.
+\end{align}
+The rates $\beta_r$ are learned. The gate compares the new context with the estimates and measures their agreement. At $i_j$ the model reads $h_{j-1}$ before writing $h_j$. Two parallel prefix scans compute all reads (Appendix~\ref{app:state}).
+
+The Ledger layer combines the pre-write state with the local representation. It attends to positions $t-64$ through $t$ and the latest occurrence of each type strictly before $t$. Its output conditions the state query. Two weighted sums over the last 24 positions produce a key for insertion and a query for lookup. We take 14 sign bits of each to address the same state table. Appendix~\ref{app:rank} gives the two projections. 

@@ -1,0 +1,52 @@
+\section{Where Should the Index Live?}
+\label{app:layout}
+An index entry contains both an address and the features used to rank it. We can move these together or keep just the addresses on the accelerator. Table~\ref{tab:layouts} compares four placements on the same book with the same weights. We check the checkpoint digest and all eight input digests across runs.
+
+\begin{center}
+\tabsetup
+\captionof{table}{\textbf{Index placement on one growing stream.} Each row covers one run on the same 910B3. Rates divide 1,046,528 prefill tokens and 2,048 forced decoding inputs by their respective elapsed times. Read and write volumes count application requests over the entire run. All four layouts store deep KV on SSD.}
+\label{tab:layouts}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrrrr@{}}
+\toprule
+& \multicolumn{2}{c}{Tokens/s} & Peak & \multicolumn{2}{c}{Traffic (GiB)} & Time\\
+\cmidrule(lr){2-3}\cmidrule(lr){5-6}
+Layout & Prefill & Decode & MiB & Read & Write & s\\
+\midrule
+SSD buckets & 6,112 & 52.63 & 351.39 & 38.37 & 17.67 & 210.13\\
+Device buckets & 9,744 & 75.17 & 2,406.21 & 14.24 & 2.00 & 134.65\\
+Joint records, all candidates & 4,198 & 67.07 & 390.21 & 98.39 & 2.50 & 279.85\\
+Joint records, eight-page shortlist & 7,110 & 69.98 & 646.33 & 34.29 & 2.50 & 176.45\\
+\bottomrule
+\end{tabular*}
+\end{center}
+
+\paragraph{Separate files.}
+The first row aggregates all eight intervals in Table~\ref{tab:paired}. Its 52.63 tokens/s covers 2,048 decode inputs, while 54.39 covers the final 256. The host reads the two buckets, ranks the entries, then requests the selected KV pages. Each insertion updates two index pages. Moving the buckets onto the accelerator removes those transfers at the cost of two resident 1\,GiB tables. Across the four rows the allocator reserves 554, 2,596, 596 and 836\,MiB at peak. Table~\ref{tab:layouts} reports active tensors.
+
+\paragraph{Joint records.}
+We append four 1,024-byte KV rows and four 256-byte index entries as one 5\,KiB record. A fixed 38.56\,MiB device directory identifies candidate records. A single round of reads brings back both keys and values. This also fetches values for losing candidates. With all candidates retained, the stream reads 98.39\,GiB and writes 2.50\,GiB. The ten-page bound in Proposition~\ref{prop:cost} applies to the separate layout.
+
+\paragraph{Shortlisting before the read.}
+A 256.125\,MiB circular buffer holds four-bit ranking features. We always include candidates whose features have expired. We rank the returned records again with their full features and keep up to four pages. At eight shortlisted pages, total read traffic falls to 34.29\,GiB. The shortlist also changes which entries contribute to confidence normalization.
+
+\begin{center}
+\tabsetup
+\captionof{table}{\textbf{Which selections survive shortlisting?} We replay 5,120 lower-block prefill queries in ten batches from 8k to 1M, with the same incoming features and candidates. Recall counts retained anchors among 18,436 valid selections. Agreement requires all four output slots in order. The last batch has 512 queries at 1M. Reads count distinct records after merging requests within each batch.}
+\label{tab:short}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrrr@{}}
+\toprule
+& \multicolumn{2}{c}{All batches (\%)} & \multicolumn{2}{c}{Last batch (\%)} & All batches\\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}
+Pages per query & Recall & Agreement & Recall & Agreement & Reads\\
+\midrule
+4 & 90.42 & 69.39 & 81.49 & 43.36 & 16,712\\
+6 & 98.09 & 94.12 & 92.82 & 78.32 & 24,225\\
+8 & 99.37 & 98.03 & 96.83 & 89.65 & 31,406\\
+12 & 99.86 & 99.57 & 99.12 & 96.88 & 44,973\\
+16 & 99.97 & 99.88 & 99.80 & 99.22 & 57,611\\
+\bottomrule
+\end{tabular*}
+\end{center}
+
+\paragraph{Following the decisions through both blocks.}
+At 128k we run a deterministic comparison against device buckets. Joint records with all candidates reproduce every selected slot and every logit. Shortlisting eight pages changes 227 of 523,264 lower-block prefill slots. During decoding it changes one lower and 75 upper slots out of 1,024 each. The next-token predictions agree on 249 of 256 steps. A fresh generation run inserts questions only at 128k. All three layouts produce identical sequences across 480 generated tokens and complete 14 of 16 passages. The 15/16 result at 128k in Table~\ref{tab:replay} includes earlier answers from 8k onward.

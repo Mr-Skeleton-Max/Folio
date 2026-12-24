@@ -1,0 +1,61 @@
+\subsection{From an Address to a Read}
+\label{sec:pages}
+An \emph{anchor} $i$ points to its successor $i+1$. Each block appends its deep KV row at every position and publishes the anchor in both index tables once its successor leaves the local window. With zero-based indexing and $W_t=[\max(0,t-64),t]$, the last eligible anchor is $t-66$. At $t=160$ this is 94, pointing to row 95 immediately before the local window.
+
+\textbf{Page selection.}
+A content bucket holds 48 records in three pages. A state bucket holds sixteen in one page. We merge the two lists, deduplicate anchors, and score the resulting candidates $C_t$. A learned gate mixes local similarities over eight, six and four tokens into $\ell_{ti}$. Let $s_{ti}$ be the dot product of the state query and the stored state key. The score and page number are
+\begin{equation}
+ r_{ti}=4\ell_{ti}+s_{ti},\qquad p(i)=\lfloor (i+1)/4\rfloor .
+\end{equation}
+In descending score order, we accept the first anchor on each distinct page until we have four pages or exhaust $C_t$. For selected page IDs $\mathcal P_t$, the reader sees
+\begin{equation}
+ \mathcal R_t=W_t\cup\{j\geq0:\lfloor j/4\rfloor\in\mathcal P_t,\ j<t-64\}.
+\end{equation}
+The final inequality removes overlap with a partial page. A row can arrive through a neighboring anchor even after its own record expires.
+
+\textbf{Joint attention.}
+Three sliding-window layers compute the reader input during lookup. Each reader head splits its 64-dimensional query and key into a content half and a rotary half. With Split-Horizon scoring~\citep{ledger}, the logit for row $j$ is
+\begin{equation}
+ a_{tj}=\frac{q_c^\top k_{jc}+2^{-(t-j)/\tau}q_p^\top k_{jp}}{8}+b_{tj}.
+\end{equation}
+The rotary halves include their position rotations. The four heads have half-lives $\tau=64,128,256,512$. Local rows have zero bias. Remote bias depends on anchor confidence and the offset of the predicted successor. Each head takes one softmax over $\mathcal R_t$.
+
+The first value head holds the normalized first 64 embedding coordinates of the source token. Its remote contribution also bypasses the feed-forward layer and enters the normalized block output through a learned gain. The other heads carry contextual values. Let $z_t$ be the residual after attention and the feed-forward network. Write $\alpha^{(1)}_{tj}$ for the first head's softmax weights and $u_j$ for its token value. The block returns
+\begin{equation}
+ y_t=\mathrm{RMSNorm}(z_t)+\gamma\,\mathrm{pad}
+ \left(\sum_{j\in\mathcal R_t\setminus W_t}\alpha^{(1)}_{tj}u_j\right).
+\end{equation}
+Padding places the weighted sum in the first 64 coordinates. The upper block projects $y_t$ to the vocabulary using tied embeddings.
+
+\textbf{Stacking.}
+Each block computes its content address from the shared embeddings. The upper recurrence takes the lower block's output, including the remote contribution. We also add the lower residual before final normalization to the upper Ledger input. Thus a lower read can change the upper state address and ranking while the content address stays fixed.
+
+\subsection{What Scales with Context Length?}
+\label{sec:bounds}
+Let $b_a(i)$ and $q_a(t)$ be the write and query addresses for table $a$. Let $N_a(i,t)$ count later eligible writes to $b_a(i)$, and let $m_c=48$ and $m_s=16$.
+
+\begin{proposition}[Candidate survival]
+\label{prop:life}
+An eligible $i$ belongs to $C_t$ if and only if at least one table $a\in\{c,s\}$ satisfies
+\[
+ q_a(t)=b_a(i)\quad\text{and}\quad N_a(i,t)<m_a.
+\]
+\end{proposition}
+\begin{proof}
+Writes rotate over three content pages and sixteen slots per page. The 48th subsequent write to that bucket first reuses the same slot. A state slot is reused after sixteen writes to its bucket. A lookup takes the union of both buckets.
+\end{proof}
+
+\begin{proposition}[Storage and reads]
+\label{prop:cost}
+With $B$ blocks and row size $s$, the KV archive occupies $BLs$ bytes before page rounding. Per step each block examines at most 64 index records and retrieves at most 16 remote rows. With separate files and four KV rows per page, lookup and insertion together read at most ten pages per block.
+\end{proposition}
+\begin{proof}
+The buckets occupy $3+1$ pages with $48+16$ slots. Four KV pages hold sixteen rows. Insertion reads at most one page per bucket.
+\end{proof}
+
+Each BF16 row has 256 key and 256 value coordinates. At 1M tokens two blocks store 2\,GiB of KV. With 4\,KiB pages the two blocks read at most 32\,KiB for lookup, 16\,KiB for index maintenance and 32\,KiB of KV, or 80\,KiB per step.
+
+\textbf{Device state.} After step $t$, let $D_t$ count all distinct token types and $U_t$ those in the last $w=\min(64,t+1)$ positions. The next step retains exactly $w+D_t-U_t$ Ledger rows per block. Each type outside the window contributes one row. The state table allocates five vectors per vocabulary entry, of which $5D_t$ are active. Ledger work grows with $D_t$ (Appendix~\ref{app:capacity}).
+
+\textbf{Parallel training.} Sorting writes by bucket and position gives each query the last $m_a$ eligible records, as in incremental lookup (Proposition~\ref{prop:life}). We hold bucket and page choices fixed during backpropagation. The next-token loss reaches the shared content and state projections through the reader bias $b_{tj}$ and candidate scores. We use a straight-through estimator for quantized ranking features (Appendix~\ref{app:rank}).
+

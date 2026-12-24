@@ -1,0 +1,168 @@
+"""Compile the causal layout once. Store compact CPU indices and exact rotation coefficients."""
+
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from copy import copy
+from types import SimpleNamespace
+import time, math
+import numpy as np
+import torch
+import mask55, ooc53
+from rotate44 import pack
+
+
+def compile_tile(s, n, raw, prev, live, ends):
+    with torch.no_grad():
+        j = np.arange(s, s + n)
+        keys = np.concatenate((live, j))
+        expiry = ends[keys]
+        # Keys are ordered by absolute position. Exclude unseen future producers
+        # before checking the expiry condition within each 512-query group.
+        groups = [
+            np.flatnonzero(expiry[: len(live) + i + 512] >= s + i)
+            for i in range(0, n, 512)
+        ]
+        w = (max(map(len, groups)) + 63) // 64 * 64
+        ix = np.full((len(groups), w), -1, np.int32)
+        for i, group in enumerate(groups):
+            ix[i, : len(group)] = group
+        lost = (expiry + 64) // 64 - s // 64
+        counts = (
+            len(live)
+            + np.arange(64, n + 1, 64)
+            - np.bincount(lost.clip(0, n // 64), minlength=n // 64 + 1).cumsum()[:-1]
+        )
+        order = np.argsort(raw[s : s + n].numpy(), kind="stable")
+        undo = np.empty_like(order)
+        undo[order] = np.arange(n)
+        prior = prev[s : s + n][order]
+        take = np.flatnonzero((prior >= 0) & (prior < s))
+        valid = prior >= s
+        fields = (
+            pack(torch.from_numpy(j)),
+            torch.from_numpy(ix),
+            torch.from_numpy(counts),
+            torch.from_numpy(order),
+            torch.from_numpy(undo),
+            torch.from_numpy(valid),
+        )
+        return fields, take, prior[take]
+
+
+def build(t):
+    dev = t.tau.device
+    n, s = t.n, t.s
+    plan = t.common.pop("compiled")
+    prev = t.live[s]
+    keys = np.concatenate((prev, np.arange(s, s + n)))
+    expires = t.ends[keys]
+    ix = plan[1].to(dev, non_blocking=True)
+    width = ix.shape[1]
+    flat = ix.clamp_min(0).long().flatten()
+    pos = torch.from_numpy(keys).to(dev, non_blocking=True)
+    old = pos.index_select(0, flat).view(-1, width)
+    last = (
+        torch.from_numpy(expires)
+        .to(dev, non_blocking=True)
+        .index_select(0, flat)
+        .view(-1, width)
+    )
+    last = last.masked_fill(ix < 0, -1)
+    at = pos[-n:]
+    queries = at.view(-1, 512, 1).float()
+    mask = ((old.float()[:, None] > queries) | (last.float()[:, None] < queries))[
+        :, None
+    ]
+    right = torch.exp2(
+        (old - at[511::512, None]).clamp_max(0).float()[..., None] / t.tau
+    ).bfloat16()[..., None]
+    scale = (
+        (plan[2].float().to(dev, non_blocking=True).log() / math.log(2048))
+        .clamp_min(1)
+        .repeat_interleave(64)[:, None]
+    )
+    if not hasattr(t, "layout_left"):
+        tau = 64.0 * 8.0 ** (torch.arange(4) / 3.0)
+        t.layout_left = torch.exp2(
+            (511 - torch.arange(n).remainder(512))[:, None] / tau
+        ).to(dev)
+    return SimpleNamespace(
+        prev=prev,
+        width=width,
+        flat=flat,
+        mask=mask,
+        right=right,
+        scale=scale.bfloat16()[None, :, :, None],
+        left=(t.layout_left * scale).bfloat16()[None, :, :, None],
+        cs=t.common["cs"],
+    )
+
+
+@contextmanager
+def compiled(enabled):
+    if not enabled:
+        yield
+        return
+    orig = ooc53.begin
+    old = mask55.LazyGeometry
+    pending = {}
+    with ThreadPoolExecutor(max_workers=1) as pool:
+
+        def begin(t, s, reverse):
+            if not hasattr(t, "cut"):
+                return orig(t, s, reverse)
+            if not hasattr(t, "plans"):
+                t.plans = {}
+                t.plan_bytes = 0
+                t.plan_wait = 0.0
+            if not reverse and s + t.n < t.cut:
+                start = s + t.n
+                pending[start] = pool.submit(
+                    compile_tile, start, t.n, t.raw, t.prev, t.live[start], t.ends
+                )
+            if s >= t.cut:
+                return orig(t, s, reverse)
+            t.begin(s, reverse)
+            if not reverse:
+                stamp = time.perf_counter()
+                plan = (
+                    pending.pop(s).result()
+                    if s in pending
+                    else compile_tile(s, t.n, t.raw, t.prev, t.live[s], t.ends)
+                )
+                t.plan_wait += time.perf_counter() - stamp
+                t.plans[s] = plan
+                t.plan_bytes += (
+                    sum(x.nbytes for x in plan[0]) + plan[1].nbytes + plan[2].nbytes
+                )
+            else:
+                plan = t.plans.pop(s)
+            fields, take, ids = plan
+            t.common["cs"] = fields[0].to(t.tau.device, non_blocking=True)
+            t.common["compiled"] = fields
+            order, undo, valid = (
+                v.to(t.tau.device, non_blocking=True) for v in fields[3:]
+            )
+            t.common["order"] = (order, undo, valid[:, None, None], take, ids)
+
+        def geometry(t, ledger):
+            if t.s >= getattr(t, "cut", 0):
+                return old(t, ledger)
+            if ledger:
+                return build(t)
+            if t.s == 0:
+                return old(t, False)
+            if not hasattr(t, "window"):
+                t.window = old(t, False)
+            window = copy(t.window)
+            window.cs = t.common["cs"]
+            window.prev = np.arange(t.s - 64, t.s)
+            return window
+
+        try:
+            ooc53.begin = begin
+            mask55.LazyGeometry = geometry
+            yield
+        finally:
+            ooc53.begin = orig
+            mask55.LazyGeometry = old

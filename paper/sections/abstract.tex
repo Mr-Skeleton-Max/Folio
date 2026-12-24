@@ -1,0 +1,5 @@
+\begin{abstract}
+Exact recall of arbitrary sequences requires storage at least proportional to sequence length. Yet a prediction may need only a few past tokens. Can a model find them without scanning its history?
+We introduce \textbf{Folio}, an autoregressive architecture that learns where to read before it needs to read. Shallow layers predict index addresses so retrieval overlaps three layers of local attention. With both the index and the key--value archive on SSD, the two-block model reads at most 80\,KiB per decoding step.
+At 8k, Folio copies 97.75\% of 64-token passages exactly, compared with 38.48\% for full attention under the same training budget. Separate language modeling runs yield similar PG19 perplexities (39.49 and 39.95). At one million tokens on an Ascend 910B3, Folio decodes $2.35\times$ as fast as full attention with 2.7\% of its peak device memory for tensors. Training with host-memory replay reaches $12.62\times$ the throughput of fused full attention.
+\end{abstract}

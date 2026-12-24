@@ -1,0 +1,39 @@
+\section{Measuring a Growing Sequence}
+\label{app:paired}
+\begin{center}
+\tabsetup
+\captionof{table}{\textbf{Paired timings on identical book inputs.} F denotes Folio-Joint and A denotes twelve-layer full attention. Peak counts active device tensors through each length. The p95 column reports step latency. KiB/step counts reads of index pages (including maintenance) and KV across both blocks. Each rate covers the newly processed interval.}
+\label{tab:paired}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrrrrrrr@{}}
+\toprule
+ & \multicolumn{2}{c}{Prefill (tok/s)} & \multicolumn{2}{c}{Decode (tok/s)} & \multicolumn{2}{c}{p95 (ms)} & \multicolumn{2}{c}{Peak (MiB)} & KiB/step\\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}\cmidrule(lr){6-7}\cmidrule(lr){8-9}
+Length & F & A & F & A & F & A & F & A & F\\
+\midrule
+8k & 10,716 & 17,925 & 51.80 & 42.00 & 22.5 & 24.8 & 313 & 416 & 21.97\\
+16k & 8,767 & 17,545 & 50.72 & 40.90 & 25.4 & 25.3 & 317 & 512 & 28.66\\
+32k & 8,019 & 18,043 & 60.84 & 41.87 & 21.4 & 24.6 & 321 & 704 & 40.47\\
+64k & 7,178 & 17,169 & 52.24 & 41.94 & 22.8 & 25.0 & 327 & 1,089 & 53.00\\
+128k & 6,287 & 12,573 & 52.29 & 41.41 & 22.1 & 24.8 & 334 & 1,874 & 61.94\\
+256k & 6,221 & 8,891 & 50.09 & 41.88 & 22.1 & 25.2 & 340 & 3,474 & 71.73\\
+512k & 6,077 & 5,620 & 50.18 & 26.20 & 23.2 & 39.1 & 346 & 6,674 & 78.19\\
+1M & 5,920 & 3,289 & 54.39 & 23.15 & 21.5 & 44.3 & 351 & 13,074 & 79.97\\
+\bottomrule
+\end{tabular*}
+\end{center}
+\paragraph{Weights and time.}
+We use Folio-Joint (Table~\ref{tab:joint}) and the twelve-layer full-attention PG19 checkpoint from Section~\ref{sec:lm}. Both models run on the same Ascend 910B3, one at a time. We use their trained Split-Horizon scores and BF16 linear layers. Each model first processes a separate warm-up sequence with 1,024 prefill tokens and 64 decoding steps. For the timed sequence we initialize a fresh cache and read the same PG19 text up to each successive length. At each length we reserve the last 256 inputs for incremental decoding. The next input always comes from the book so the complete prefix matches between models. We verify the prefix digest at every boundary.
+
+Each step includes the vocabulary projection and the transfer of the top prediction to the host. We retain logits for later scoring. At each boundary we drain both write queues and synchronize the device. Prefill measures only the newly appended portion. The 1,046,528 prefill inputs take 171.2\,s in Folio and 229.5\,s in full attention. Including decoding gives 210.1 and 287.2\,s for these implementations. Folio scores 46.43 PPL across 2,048 positions. The original serial implementation scored 46.42 and the chunked evaluator 46.43. Peak allocation counts active device tensors, including model weights, temporary buffers and any retained logits. We reset the peak counter at each boundary and report the running maximum.
+
+\paragraph{Storage path.}
+Each block opens index and KV files with \texttt{O\_DIRECT} on the local container volume. We check the flag on all four descriptors. The host exposes a nonrotational Huawei RAID1 volume. The application requested 80,466,560 sectors of 512 bytes. The volume reported 80,472,032 sectors across the eight intervals. The write figures measure application requests. Each block writes two index pages per step and one KV page per four steps.
+
+\paragraph{Batched prefill.}
+We process 512 positions at a time. Segmented scans compute token states by type. The host groups requests for the same page and resolves each query against its own causal prefix. A fused reader consumes the pages and local window. Only the lower reader supplies features to the next block during prefill. Both blocks write their archives, and both readers run during decoding.
+
+\paragraph{Incremental full attention.}
+All twelve layers cache past keys and values. A fused attention kernel visits every causal position. All queries in a 512-token tile share a positional origin. We refresh the positional key factors once per tile, retaining the unscaled positional channels in a ring. Beyond $136\times512$ tokens the largest right factor is at most $2^{-136}$ and rounds to zero in BF16. The content channels and values remain accessible over the entire history. At 1M a single fused call per layer yields 3.75 tokens/s. For the comparison we use a faster reference. It uses the incremental kernel through 256k. For larger histories, 8k tiles return their values and log normalizers. A softmax over these normalizers weights the partial values for each head. On eight random single-query inputs spanning 8k to 1M, the relative output error against one fused call stays below 0.37\%. At 8k and 80k the complete decoder agrees with an independent batched evaluator on 1,019 and 1,008 of 1,024 top predictions.
+
+\paragraph{Separate generation run (Table~\ref{tab:replay}).}
+The original SSD decoder running Folio-Joint inserts sixteen questions in the last 2,048 positions at each length. The source band starts a quarter of the way through the sequence. We cross cue lengths of 6, 10, 14 and 20 with answer lengths of 8, 16, 32 and 64. Each answer starts from the last cue token. The decoder appends its own greedy output at every step, including errors. These tokens remain in the history for later queries. Every token must match the original passage for the answer to count.

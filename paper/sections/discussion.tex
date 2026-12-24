@@ -1,0 +1,10 @@
+\section{Discussion}
+\label{sec:discussion}
+\textbf{Finding and using a row.}
+The short-cue failures in Section~\ref{sec:width} often begin with a missing page. In the 1M SSD generation test, replay exposes the target at all thirteen first errors (Table~\ref{tab:replay}). Both options reach the final reader on all 256 conditional inputs, yet zero pairs pass (Appendix~\ref{sec:frozen}). In these cases, raising target coverage alone leaves the choice between visible rows unresolved.
+
+\textbf{Sensitivity to the condition.}
+At 8k, Folio-Mixed changes its prediction on 1,946/2,048 pairs. Each continuation from Folio-LM changes it on just 39 pairs, with or without language batches (Table~\ref{tab:objectives}). Both choose one of the two options on over 99\% of inputs yet rarely follow the condition. One hypothesis is that training reinforces the shared cue more strongly than the signal linking the condition to one option.
+
+\textbf{Model size and concurrency.}
+Our 16.58M-parameter decoder serves one stream. At fixed precision, doubling KV width doubles the bytes needed for the same rows. More simultaneous streams can share SSD bandwidth but also introduce queueing. The critical quantity is the time left waiting for pages after the three local layers finish.

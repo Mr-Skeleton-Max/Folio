@@ -1,0 +1,39 @@
+\section{Learning What to Retain}
+\label{app:state}
+\paragraph{Parallel construction.}
+Let $T_{a,b}(z)=az+b$. Composition gives
+\[
+ T_{a_2,b_2}\circ T_{a_1,b_1}=T_{a_2a_1,\,a_2b_1+b_2}.
+\]
+Group positions stably by token type. Within each group an exclusive scan of $(1-\beta_r,\beta_r v_j)$, initialized at zero, gives $M_{j-1,r}$ at every occurrence. The four rows depend only on the input sequence. Once these rows are available, a pointwise network evaluates all $w_j$. A second exclusive scan of $(1-w_j,w_jv_j)$ produces $h_{j-1}$. Restoring the original order gives the same read-before-write state as incremental decoding.
+
+The input vector summarizes seven preceding embeddings. The gate takes four inner products with the rows of $M$, four with their unit vectors, and the sixteen entries of their normalized Gram matrix. A 48-unit hidden layer with SiLU activation maps these features to a scalar, with an affine term in the mean cosine similarity. Per block, five 96-dimensional vectors per type require 58.59\,MiB in FP32 for 32,000 types.
+
+\paragraph{The choice of indexer depends on the query.}
+In a preliminary six-layer experiment, we replace the first two layers and train each model with the same fixed alignment, source-ranking loss and history alignment loss. Each of 128 books supplies sixteen passages and sixteen paired updates. In a pair, one distant fact changes which of two continuations is correct. Both candidates reach the reader in every pair. Gated DeltaNet~\citep{gdn} copies the most passages. The per-type recurrence followed by Ledger most often ranks the correct occurrence first on both versions.
+
+\begin{table}[!ht]
+\caption{Six-layer models with a common sparse reader design at 8k. The rows specify the first two layers. We count 2,048 passages and 2,048 pairs. Both ranks correct requires the right source to rank first on each version.}
+\tabsetup
+\begin{tabular*}{.95\linewidth}{@{\extracolsep{\fill}}lrrr@{}}
+\toprule
+Shallow layers & Exact copy (32 tokens) & Both ranks correct & Both answers correct\\
+\midrule
+Gated DeltaNet $\times 2$ & \textbf{1,962} & 8 & 3\\
+Ledger $\times 2$ & 1,911 & 1,581 & 1,018\\
+Token recurrence + Ledger & 1,879 & \textbf{1,990} & \textbf{1,985}\\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+\paragraph{Which writes matter?}
+We introduce twelve intervening occurrences of the same type in different contexts. The two candidates remain in the pool on all 96 pairs. In the recurrence model, suppressing one distractor write leaves 92/96 pairs correct, as before. Suppressing the update reduces it to zero. Exchanging the gate values at an update and a distractor retains 36 pairs, compared with 91 for exchanging two distractors. The intervention changes only the rate of incorporation into $h$.
+
+\paragraph{The alignment error.}
+The preliminary model reads a state at a fixed offset from the end of the prompt. Increasing prompt length from eight to nine moves the relevant state by one position. Both candidate pages still arrive on all 128 pairs, but the number of correct pairs falls from 128 to zero. This failure motivates varying prompt length independently of the address width.
+
+\paragraph{Can the recurrence replace access to the original rows?}
+In a six-layer Ledger control, each layer reads its local window and the latest occurrences. The mean correct prefix on 384 passages rises from 1.21 to 1.82 tokens with the recurrence in the first layer and falls to 0.63 with a recurrence at every layer. All three models complete zero 32-token passages. Folio uses the recurrence to condition the address and retains separate rows for the individual occurrences.
+
+\paragraph{Causal ordering of page writes.}
+For a content bucket, order the writes by increasing anchor position. Write number $j$ (starting at zero) uses page $j\bmod 3$ and slot $\lfloor j/3\rfloor\bmod16$. At query time only the prefix of writes with $i\leq t-66$ participates. The latest eligible write to each slot is exactly the entry left by streaming insertion. For the state bucket, the slot is $j\bmod 16$. Resolving these predecessors by segmented ranks allows queries in a training chunk to be processed together. Page alignment may include rows beyond the designated successor, so a second mask keeps only rows strictly older than the recent window. Changing the future suffix leaves the candidates, pages and predictions at all 341 tested prefix positions unchanged.

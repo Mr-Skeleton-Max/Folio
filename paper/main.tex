@@ -1,0 +1,65 @@
+% !TEX program = pdflatex
+\pdfoutput=1
+\documentclass{article}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{xcolor,microtype,graphicx}
+\usepackage[hyperfootnotes=false]{hyperref}
+\usepackage{xurl,multicol}
+\setlength{\multicolsep}{4pt}
+\newenvironment{columnsbody}{\begin{multicols}{2}\raggedcolumns}{\end{multicols}}
+\newcommand{\fulltable}[1]{\par\begingroup\tabsetup\captionof{table}{#1}} 
+\newcommand{\closetable}{\par\endgroup\medskip}
+\usepackage[preprint]{icml2027}
+\captionsetup{hypcap=false}
+\usepackage{amsmath,amssymb,booktabs,tabularx,tikz,placeins,amsthm,enumitem,multirow}
+\usetikzlibrary{arrows.meta,positioning,calc}
+\definecolor{pine}{HTML}{00685F}
+\definecolor{ink}{HTML}{203747}
+\definecolor{copper}{HTML}{AE481F}
+\newcommand{\papername}{Folio: Scaling Context Beyond GPU Memory with SSD-Backed Sparse Attention}
+\hypersetup{pdftitle={\papername},pdfsubject={Preprint, version 1.0.0},colorlinks=true,linkcolor=black,citecolor=pine,urlcolor=pine}
+\icmltitlerunning{Folio: Scaling Context Beyond GPU Memory}
+\emergencystretch=1em
+\newtheorem{proposition}{Proposition}
+\newtheorem{lemma}{Lemma}
+\setlist{nosep,leftmargin=1.35em}
+\setcounter{dbltopnumber}{3}
+\renewcommand{\dbltopfraction}{0.84}
+\newcommand{\tabsetup}{\centering\small\setlength{\tabcolsep}{3pt}\renewcommand{\arraystretch}{1.09}}
+\renewcommand{\today}{December 24, 2026}
+\begin{document}
+\twocolumn[
+\icmltitle{\papername}
+\begin{icmlauthorlist}
+\icmlauthor{Yuyue Li}{cqu}
+\end{icmlauthorlist}
+\icmlaffiliation{cqu}{National Elite Institute of Engineering, Chongqing University, Chongqing, China}
+\icmlcorrespondingauthor{Yuyue Li}{20242803@stu.cqu.edu.cn}
+\icmlkeywords{Sparse attention, long context, key-value cache, prefetching}
+\vskip 0.3in
+]
+\printAffiliationsAndNotice{Version 1.0.0. Independent research.}
+\input{sections/abstract}
+\input{sections/intro}
+\onecolumn
+\input{sections/copy}\clearpage
+\input{figures/block}
+\begin{columnsbody}
+\input{sections/method}
+\end{columnsbody}
+\clearpage
+\begin{columnsbody}
+\input{sections/reader}
+\end{columnsbody}
+\clearpage
+\input{sections/experiments}
+\clearpage
+\begin{columnsbody}
+\bibliographystyle{icml2027}
+\bibliography{references}
+\end{columnsbody}
+\clearpage
+\appendix
+\input{sections/appendix}
+\end{document}

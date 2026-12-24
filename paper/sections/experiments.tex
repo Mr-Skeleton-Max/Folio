@@ -1,0 +1,55 @@
+\section{Experiments}
+\label{sec:exp}
+\fulltable{\textbf{How much information can four pages per block deliver?} The four twelve-layer models train from scratch on the same 115.5 million tokens, with 1.28 million ordinary language labels. Only the final row passes the lower residual directly to the upper Ledger layer. Each accuracy column reports the percentage of complete passages or groups answered correctly at 8k.}
+\label{tab:stack}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrrrrrr@{}}
+\toprule
+ & & \multicolumn{3}{c}{Exact copy, by passage length} & \multicolumn{3}{c}{Plurality, by source count} & Two-way\\
+\cmidrule(lr){3-5}\cmidrule(lr){6-8}
+Model & PPL & 8 & 32 & 64 & 3 & 4 & 5 & selection\\
+\midrule
+Full attention & 310.08 & 85.45 & 57.62 & 38.48 & 10.40 & 11.28 & 6.54 & 0.00\\
+Second reader only & 343.15 & 98.83 & 97.46 & 96.48 & 99.90 & 99.51 & 66.11 & 37.99\\
+Two readers, no direct residual & 329.13 & 98.83 & 97.95 & 96.29 & 100.00 & 100.00 & 37.55 & 69.04\\
+\textbf{Folio-Mixed} (two readers + residual) & \textbf{248.73} & 98.73 & 98.34 & \textbf{97.75} & 99.90 & 99.76 & \textbf{96.39} & \textbf{95.26}\\
+\bottomrule
+\end{tabular*}
+\closetable
+
+\begin{columnsbody}
+\subsection{Learning to Retrieve with Two Lookups per Block}
+\label{sec:tasks}
+Can four remote pages per block sustain the repeated reads in Table~\ref{tab:copycontrol}? We train \textbf{Folio-Mixed} (16.58M parameters) and full attention (16.65M) from scratch on the same retrieval-heavy curriculum. Section~\ref{sec:lm} starts with language pretraining.
+
+Each task places sources at random disjoint positions and queries them later. We train with next-token loss, without source coordinates. Training forms causal candidate sets on the accelerator (Section~\ref{sec:bounds}). Incremental decoding retrieves pages from SSD. Here $1\mathrm{k}=2^{10}$ and $1\mathrm{M}=2^{20}$ tokens.
+
+\textbf{Copying tests sustained access.} Repeating the opening words reduces ambiguity at query time. Folio has already indexed each eligible position by then. Later writes to the same bucket can evict the source record (Proposition~\ref{prop:life}). We vary the gap to test how long the source stays accessible and the answer length to test sustained recall.
+
+During training we replace the source continuation with random tokens with probability 0.25 before copying it. Answers span 6--48 tokens in training and up to 64 in testing. From the same initial history, greedy generation and teacher forcing agree on exact passage success. Their prefixes coincide until the first error, which already fails the passage. Later token accuracy can differ.
+
+\textbf{Plurality tests aggregation.} Several distant copies of the same cue have different next tokens. The target is the most frequent continuation. For five sources, suppose the votes are $A,A,A,B,B$. Changing any one $A$ to $B$ reverses the answer. We require the original and all three changes to be correct. With four sources the votes are $A,A,B,C$, so a unique winner needs only two votes. Three sources use $A,A,B$. Each variant changes one supporting vote per question.
+
+\columnbreak
+\textbf{Conditional selection tests disambiguation.} Two sources $P\,X\,A$ and $Q\,X\,B$ share the cue $X$, so matching $X$ alone leaves two answers. An intervening occurrence repeats context $P$ or $Q$ followed by the first token of $X$. At the final $X$, the model should answer $A$ or $B$ accordingly. Zero to three distractors repeat that first token in unrelated contexts. A pair passes only if both answers follow the condition.
+
+\textbf{Scoring.} Training cues vary from five to sixteen tokens, excluding ten and fourteen for evaluation. Each copy column contains 1,024 passages. Each other accuracy column contains 2,048 groups of related inputs, with 32 questions per text changed together. Appendix~\ref{app:stack} repeats the conditional intervention one question at a time. Perplexity (PPL) is the exponential of mean next-token loss over 768 unmodified positions in each of 64 texts. Appendix~\ref{app:objectives} varies how often training includes unmodified text.
+
+\subsection{What Does a Second Read Add?}
+\label{sec:stack}
+\textbf{One reader sustains copying.}
+With only the second block reading remote pages, the model copies 96.48\% of 64-token passages exactly (Table~\ref{tab:stack}). Under the same curriculum, Folio-Mixed and full attention predict 99.94\% and 97.90\% of tokens correctly given the true prefix. Requiring all 64 tokens to match gives 97.75\% and 38.48\% exact passages.
+
+\textbf{A second reader helps some tasks and hurts others.}
+Passing only the lower block output $y_t$ to the upper block raises conditional accuracy from 37.99\% to 69.04\% relative to training with one reader. Five-source voting falls from 66.11\% to 37.55\%.
+
+\textbf{The connection between readers matters.}
+Folio-Mixed also passes the residual $z_t$ to the upper Ledger layer. Five-source voting rises to 96.39\% and conditional selection to 95.26\%. The two readers together can access up to eight pages, while the final reader alone has four. Both two-reader models admit all five sources to the final candidate pool in every group. The final reader can fetch only four of the five pages. The first read could change which pages arrive next, carry information from a page the second reader omits, or help interpret the rows that arrive. We replay the second reader's original anchors and confidence scores.
+
+\end{columnsbody}
+
+\clearpage
+\input{sections/ablation}
+\clearpage
+\input{sections/remote}
+\clearpage
+\input{sections/cost}

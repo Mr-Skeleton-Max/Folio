@@ -1,0 +1,46 @@
+\input{sections/state}
+\clearpage
+\section{Index Layout and Causal Access}
+\label{app:rank}
+\paragraph{State projection.}
+Let $m_t$ and $H_t$ be the normalized pre-write trace and Ledger output. We pool context vectors $d_t^K=v_t$ for writes and $d_t^Q=m_t+0.12\,\mathrm{unit}(W_Q H_t)$ for queries. For $a\in\{K,Q\}$,
+\[
+ D_t^a=\mathrm{unit}\!\left(\sum_{l=0}^{23}\exp(g^a_{t-l}+\lambda^a_l)\,\epsilon_l\odot d^a_{t-l}\right).
+\]
+The gate logits $g_t$ are linear in $H_t$, $v_t^\top m_t$, $\|v_t\|^2$ and $\|m_t\|^2$. Learned lag weights $\lambda$ and fixed signs $\epsilon_l$ distinguish offsets. Missing terms vanish. Signs of coordinates 48--61 (zero-based) give the address. Full quantized vectors give $s_{ti}$.
+
+\paragraph{Content projection.}
+We mask a shared eight-position projection by width and normalize. The four-token vector $f_t$ selects bucket $\langle a,Q_{256}(f_t)\rangle\bmod81{,}920$ for fixed integers $a$ and $Q_S(x)=\mathrm{clip}(\mathrm{round}(Sx),-127,127)$. Each record uses 96, 24 and 24 bytes for widths eight, six and four, 96 for state, eight for position and eight for padding. Each block has $(3\cdot81{,}920+2^{14})$ pages of 4\,KiB (1\,GiB). Host cursors track the next slot.
+
+\paragraph{From a selected anchor to a logit.}
+Let $p_{ti}$ collect the three content dot products. We score with $\hat x=Q_S(x)/S$ on both sides, using $S=256$ for width eight and state, and $S=128$ for the renormalized last 24 coordinates at widths six and four. Then $\ell_{ti}=p_{ti}^{\top}\mathrm{softmax}(A\hat D_t^Q+Cp_{ti}+d)$. With learned threshold $\theta$,
+\[
+ u_{ti}=48\ell_{ti}+\operatorname{softplus}(18(s_{ti}-\theta)),\qquad
+ c_{ti}=u_{ti}-\log\sum_{j\in C_t}\exp(u_{tj})+24(\ell_{ti}-1).
+\]
+For row $j$ on the page chosen by $i$, head $h$ adds $b_{tj}=\delta_h+\eta_h c_{ti}+\xi_h\mathbf 1[j=i+1]$ with learned coefficients.
+
+\paragraph{Gradient path.}
+We stop gradients through hashing, sign tests and page selection by $r_{ti}$. For scoring we use $x+\operatorname{stopgrad}(\hat x-x)$, so rounding and clipping have an identity backward pass. Gradients pass from $b_{tj}$ through $c_{ti}$ and the similarities $\ell_{ti},s_{ti}$ to query and key projections. Even unselected candidates can receive gradients through the log normalizer over $C_t$. Updating these shared projections can change future addresses without page labels.
+
+\input{sections/width}
+\clearpage
+\input{sections/stack}
+\clearpage
+\input{sections/language}
+\clearpage
+\input{sections/systems}
+\clearpage
+\input{sections/train}
+
+\clearpage
+\input{sections/measure}
+\clearpage
+\input{sections/layout}
+\clearpage
+\input{sections/capacity}
+
+\clearpage
+\input{sections/quality}
+\clearpage
+\input{sections/stress}

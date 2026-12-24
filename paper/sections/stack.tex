@@ -1,0 +1,50 @@
+\section{What Passes Between Two Blocks?}
+\label{app:stack}
+\paragraph{Intervening on a trained reader.}
+We use the two-reader model without the direct residual. We save the second reader's selected anchors and confidence scores, suppress the first remote read and restore both outputs. This fixes the second reader's pages and logit biases while the model recomputes its hidden states and KV rows. The intact model copies 250 of 256 passages exactly. Removing the first read leaves 16. Replaying the second lookup brings the total to 18.
+
+\begin{table}[!ht]
+\caption{Exact accuracy on 16 texts (256 passages and 512 groups per other task). Rows 1--5 use the frozen two-reader model without the direct residual. The final row uses separately trained weights. Scores in percent.}
+\tabsetup
+\begin{tabular*}{.95\linewidth}{@{\extracolsep{\fill}}lrrr@{}}
+\toprule
+Intervention & Copy 64 & Five sources & Conditional selection\\
+\midrule
+Both reads & 97.66 & 40.82 & 67.97\\
+Remove first read & 6.25 & 52.15 & 68.75\\
+Remove first, replay second lookup & 7.03 & 40.43 & 68.95\\
+Remove second read & 0.00 & 0.00 & 0.00\\
+Two pages per block & 98.44 & 10.35 & 68.16\\
+\midrule
+Train with second read alone & 98.05 & 66.99 & 41.02\\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+Training with the second read alone gives 251/256 exact copies, versus 16/256 when we remove the first read after training. Halving the page budget at evaluation changes copying by $+0.78$ points and five-source accuracy by $-30.47$ points. The two tasks put different demands on the number of distinct addresses available per step.
+
+\paragraph{Depth and gradient flow.}
+Let $z$ be the first block's residual before normalization and $u$ the input to the second Ledger layer. We compare $u$, $u+z$, and $u+\operatorname{stopgrad}(z)$. The last two expressions agree in the forward pass at identical parameters. Only the continuous path contributes the additional gradient $\partial\mathcal L/\partial u$ directly to $z$. We train on language alone and evaluate 768 labels in each of 64 texts.
+
+\begin{table}[!ht]
+\caption{Language-only perplexity by update count. The last two runs end at 4,096 updates. Each evaluation uses 49,152 labels.}
+\tabsetup
+\begin{tabular*}{.95\linewidth}{@{\extracolsep{\fill}}lrrrr@{}}
+\toprule
+Model & 1,670 steps & 4,096 & 6,144 & 8,192\\
+\midrule
+Full attention, six layers & 124.20 & 82.65 & 79.56 & 69.86\\
+Full attention, twelve layers & 127.54 & 81.28 & 77.48 & 67.17\\
+One block & 116.73 & 77.51 & 74.09 & 65.34\\
+Two blocks & 141.32 & 86.13 & 82.11 & 70.42\\
+Two blocks, stopped gradient & 246.09 & 134.34 & --- & ---\\
+Two blocks, continuous residual & 119.20 & 74.74 & --- & ---\\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+\paragraph{Mixed training.}
+Folio-Mixed and the two-reader ablation start from the same initialization and see the same examples. A copying curriculum runs for 5,750 updates. The next 8,350 updates contain four copying, two language, two conditional and two aggregation batches per ten updates. Copying starts at 128 tokens and doubles to 8k. Every 250 updates we score a development set. Advancement requires at least 85\% first-token and 90\% token accuracy twice in succession and a minimum number of updates at the current length. Mixed training restarts at 512 tokens and grows to 8k. The continuous path improves five-source accuracy by 58.84 percentage points and conditional accuracy by 26.22 points. Both scores improve on each of the 64 texts. With longer prompts of 17, 19, 21 and 23 tokens, five-source accuracy rises from 48.58\% to 87.89\% and conditional accuracy from 63.53\% to 93.95\%.
+
+\paragraph{Changing one distant condition.}
+We next use 64 new texts, placing one question in each. We change only its distant condition. Folio-Mixed gains ten pairs and loses fifteen relative to the two-reader ablation, scoring 39/64 against 44/64.

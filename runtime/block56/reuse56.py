@@ -1,0 +1,109 @@
+"""Reuse the expensive Ledger attention, including exact native softmax statistics."""
+
+from contextlib import contextmanager
+import torch, torch_npu
+from geometry53 import History, Rotate
+import overlap
+from plan56 import Prefetch
+
+
+class Saved(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, q, k, v, mask, out, mx, den):
+        ctx.save_for_backward(q, k, v, mask, out, mx, den)
+        return out
+
+    @staticmethod
+    def backward(ctx, dy):
+        q, k, v, mask, out, mx, den = ctx.saved_tensors
+        dq, dk, dv, _ = torch_npu.npu_fusion_attention_grad(
+            q,
+            k,
+            v,
+            dy.contiguous(),
+            4,
+            "BSH",
+            atten_mask=mask,
+            softmax_max=mx,
+            softmax_sum=den,
+            attention_in=out,
+            scale_value=0.125,
+            keep_prob=1.0,
+            sparse_mode=1,
+            inner_precise=1,
+        )
+        return dq, dk, dv, None, None, None, None
+
+
+class Reuse(History):
+    def apply(self, q, k, v):
+        t = self.tape
+        if self.i != 1 or not isinstance(t, Prefetch) or t.s >= t.cut:
+            return super().apply(q, k, v)
+        g = self.geom
+        qc, qp = Rotate.apply(q, g.cs).chunk(2, -1)
+        qq = torch.cat((qc * g.scale, qp * g.left), -1).view(-1, 512, 256)
+        kv = torch.cat((Rotate.apply(k, g.cs), v), -1).reshape(t.n, 512)
+        t.put(1, kv)
+        if len(g.prev):
+            kv = torch.cat((t.get(1, g.prev), kv), 0)
+        if t.reverse and t.late:
+            from late56 import Late
+
+            data = t.saved_attention.pop((t.s, t.block))
+            t.received += sum(x.nbytes for x in data)
+            return Late.apply(
+                qq,
+                kv,
+                g.flat,
+                g.right,
+                g.mask,
+                *(x.to(q.device, non_blocking=True) for x in data),
+            ).view_as(q)
+        rows = kv.index_select(0, g.flat).view(-1, g.width, 4, 128)
+        kc, kp, val = rows.split((32, 32, 64), -1)
+        kk = torch.cat((kc, kp * g.right), -1).view(-1, g.width, 256)
+        vv = val.contiguous().view(-1, g.width, 256)
+        tag = (t.s, t.block)
+        if t.reverse:
+            data = t.saved_attention.pop(tag)
+            y = Saved.apply(
+                qq, kk, vv, g.mask, *(x.to(q.device, non_blocking=True) for x in data)
+            )
+            t.received += sum(x.nbytes for x in data)
+        else:
+            if not hasattr(t, "saved_attention"):
+                t.saved_attention = {}
+                t.saved_size = 0
+            y, mx, den = torch_npu.npu_fusion_attention(
+                qq,
+                kk,
+                vv,
+                4,
+                "BSH",
+                atten_mask=g.mask,
+                scale=0.125,
+                keep_prob=1.0,
+                sparse_mode=1,
+                inner_precise=1,
+            )[:3]
+            data = []
+            for src in (y, mx, den):
+                dest = torch.empty(src.shape, dtype=src.dtype, pin_memory=True)
+                dest.copy_(src, non_blocking=True)
+                t.saved_size += dest.nbytes
+                t.sent += dest.nbytes
+                data.append(dest)
+            t.saved_attention[tag] = data
+        return y.view_as(q)
+
+
+@contextmanager
+def reuse(enabled):
+    prev = overlap.History
+    try:
+        if enabled:
+            overlap.History = Reuse
+        yield
+    finally:
+        overlap.History = prev

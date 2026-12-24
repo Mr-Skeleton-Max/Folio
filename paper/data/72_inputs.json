@@ -1,0 +1,23 @@
+{
+  "deepseek_tokenizer_sha": "c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b",
+  "wt103_shards": {
+    "wt103_train_0.parquet": "74da360f23826045b3e6ac6375411fdb15f003030aa74f2596ed08b857cb9212",
+    "wt103_train_1.parquet": "ba090ac30dbf5461e8dcbdd1a1b8e6f3cf9c2c756d64f0c1220450acd514f720"
+  },
+  "folio": {
+    "books": 90,
+    "speed_book": "45313",
+    "packed_sha": "503f56570d7830b6cf642b31085f3f3ae7b256c24d9df260b1501ca885bd05a2",
+    "tokenizer_sha": "9e556afd44213b6bd1be2b850ebbbd98f5481437a8021afaf58ee7fb1818d347"
+  },
+  "qwen3": {
+    "n": 110420829,
+    "types": 62492,
+    "sha": "6a2ee4591160e637a5e38160b446f92e8c4b34d9f8f64fe3691a18f64054647c"
+  },
+  "deepseek": {
+    "n": 106307241,
+    "types": 67476,
+    "sha": "609e218588238ae7a95f1b237452fa1d30605967746129f495d0bb2f9eb39f95"
+  }
+}

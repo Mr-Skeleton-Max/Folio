@@ -1,0 +1,51 @@
+\section{Overlapping Page Access with Local Attention}
+\label{app:io}
+\paragraph{Traffic.}
+In incremental decoding each block performs two bucket lookups. A miss on an unwritten page needs no data transfer. As the table fills, both queries and delayed insertions read more allocated pages. Once full, four query pages and two read--modify--write pages account for 24\,KiB of index reads. Four remote pages add 16\,KiB of KV. At 1M the observed total in Table~\ref{tab:scaling} is within 0.05\,KiB of this upper bound.
+
+\begin{table}[!ht]
+\caption{One-block decoding from SSD with known next inputs. Each length includes 1,536 steps, with 448 scored copy tokens across 24 passages. Peak counts active device tensors.}
+\label{tab:scaling}
+\tabsetup
+\begin{tabular*}{.92\linewidth}{@{\extracolsep{\fill}}lrrrr@{}}
+\toprule
+Length & KiB read/step & Peak MiB & Tokens/s & Exact /24\\
+\midrule
+8k   & 15.96 & 189.53 & 87.04 & 24\\
+16k  & 20.36 & 204.01 & 89.96 & 23\\
+32k  & 23.93 & 207.54 & 92.22 & 24\\
+64k  & 28.28 & 215.54 & 92.41 & 24\\
+128k & 32.28 & 221.12 & 84.46 & 24\\
+256k & 36.54 & 227.61 & 81.28 & 23\\
+512k & 39.58 & 233.34 & 80.40 & 19\\
+1M & 39.95 & 238.25 & 87.75 & 23\\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+The decoder uses the four-token address model of Appendix~\ref{app:width}. At each length the exact count covers the 24 passages of the growing stream.
+
+\paragraph{Scheduling.}
+We issue a request as soon as the shallow features are available. A host worker resolves the buckets and gathers distinct KV pages. Meanwhile, the accelerator computes three SWA layers. A single framework call submits their projections, normalizations, attention and feed-forward operations in order. At 32k the SWA and reader kernels each improve decoding speed, and combining their effects with grouped submission reaches 94.47 tokens/s.
+
+\begin{table}[!ht]
+\caption{Paired 32k decoding rates in tokens/s. Each row has its own baseline on the same device. Gains are relative to that row.}
+\tabsetup
+\begin{tabular*}{.86\linewidth}{@{\extracolsep{\fill}}lrrr@{}}
+\toprule
+Change & Before & After & Gain\\
+\midrule
+Shallow fusion & 50.21 & 59.97 & 19.4\%\\
+SWA kernel & 57.47 & 63.73 & 10.9\%\\
+Reader kernel & 57.47 & 66.05 & 14.9\%\\
+Both kernels & 57.47 & 75.63 & 31.6\%\\
+Grouped submission & 74.60 & 94.47 & 26.6\%\\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+\paragraph{Two blocks on the earlier mixed checkpoint.}
+The upper state address depends on the lower read, so the two requests occur in sequence. With 8,064 prefill tokens and 128 common decoding inputs, batched prefill and incremental tail processing raise prefill throughput from 429 to 2,760 tokens/s and decode throughput from 44.92 to 61.97 tokens/s. The 95th percentile step time falls from 25.11 to 18.18\,ms. The two executions differ in 36 of 1,024 page slots and agree on all 128 next-token predictions.
+
+\paragraph{Read and write volume.}
+At 1M, the one-block decoder writes 3,072 index pages and 384 KV pages in 1,536 steps, or 9\,KiB per step. Each new record updates one page in each bucket. Four consecutive KV rows fill a single page. The resulting 48.95\,KiB of total traffic per step includes both reads and writes at the direct I/O interface.

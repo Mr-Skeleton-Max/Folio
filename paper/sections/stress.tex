@@ -1,0 +1,63 @@
+\section{Additional Tests of Folio-Joint}
+\label{sec:frozen}
+\fulltable{\textbf{Length and sample composition.} Panel A expands the four texts in Table~\ref{tab:distance} at 8k and 128k. Panel B scores the same 1,024 labels per ending at every length. At 1M, Folio-Joint scores 21.28 PPL on the central ending alone (Table~\ref{tab:joint}) and 33.05 across all seven endings of that book.}
+\label{tab:stress}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}llrrrrr@{}}
+\toprule
+\multicolumn{7}{l}{\textit{A. Expanded sets including the original four texts}}\\
+Sample & Length & Copy tokens & Copy 64 & Single votes & Vote groups & Conditional pairs\\
+\midrule
+64 texts & 8k & 65,458/65,536 & 967/1,024 & 7,819/8,192 & 1,741/2,048 & 24/2,048\\
+16 texts & 128k & 16,369/16,384 & 243/256 & 1,902/2,048 & 393/512 & 6/512\\
+\bottomrule
+\end{tabular*}
+\par\smallskip
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrrrr@{}}
+\toprule
+\multicolumn{7}{l}{\textit{B. PG19 perplexity on the last 1,024 tokens of each window}}\\
+ & \multicolumn{3}{c}{Folio-LM} & \multicolumn{3}{c}{Folio-Joint}\\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}
+History at 1M & 8k & 128k & 1M & 8k & 128k & 1M\\
+\midrule
+One book, seven endings & 18.98 & 17.33 & 17.79 & 19.23 & 17.90 & 33.05\\
+18 books, other texts prepended & 32.12 & 33.03 & 36.18 & 33.21 & 35.38 & 94.81\\
+\bottomrule
+\end{tabular*}
+\closetable
+
+\fulltable{\textbf{Folio-Joint generation and replay on the same passages.} Each length introduces sixteen new questions in one growing book. We count correct tokens out of 480 and exact passages out of 16. The chunked evaluator replays either the generated history or the reference answers for the current set. Agreement counts predictions matching the SSD decoder on its generated history.}
+\label{tab:replay}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrrrrrr@{}}
+\toprule
+& \multicolumn{3}{c}{Greedy generation on SSD} & \multicolumn{3}{c}{Replay of generated history} & \multicolumn{2}{c}{Reference replay}\\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}\cmidrule(lr){8-9}
+Length & First token & Tokens & Exact & Tokens & Exact & Agreement & Tokens & Exact\\
+\midrule
+8k & 15/16 & 398 & 13 & 398 & 13 & 480 & 474 & 13\\
+16k & 16/16 & 449 & 15 & 449 & 15 & 480 & 479 & 15\\
+32k & 16/16 & 435 & 12 & 435 & 12 & 480 & 474 & 12\\
+64k & 14/16 & 245 & 9 & 247 & 9 & 478 & 472 & 9\\
+128k & 16/16 & 422 & 15 & 422 & 15 & 480 & 479 & 15\\
+256k & 16/16 & 464 & 14 & 464 & 14 & 479 & 478 & 14\\
+512k & 16/16 & 329 & 12 & 329 & 12 & 477 & 468 & 12\\
+1M & 14/16 & 166 & 3 & 167 & 3 & 475 & 451 & 3\\
+\bottomrule
+\end{tabular*}
+\closetable
+\begin{columnsbody}
+\textbf{What changes across tests?}
+Table~\ref{tab:distance} holds the passages and their 10- or 14-token cues fixed. At 1M, 34 errors affect 21 of 64 passages. Table~\ref{tab:replay} uses another book, cues of 6, 10, 14 and 20 tokens, and answers of 8, 16, 32 and 64 tokens. The source band moves with length. Earlier generated answers remain in the prefix (Appendix~\ref{app:paired}).
+
+\textbf{What changes on replay?}
+For a fixed starting history, the first error ends the chance of an exact copy. In this stream, replacing all sixteen answers can also change the history of later questions. We therefore compare the pass or fail result for each passage. All three evaluations pass the same 93 of 128 passages, including the same three at 1M.
+
+At 1M, replay agrees with the SSD decoder on 475/480 predictions, including all thirteen first errors. The target row is visible at each first error. In the chunked evaluator, replacing the current answers with the reference text raises visible targets from 173 to 473 and correct tokens from 167 to 451. Sampling four more sets across the first three quarters of this book gives 11/64 exact passages with reference prefixes.
+
+\textbf{Conditional pairs.}
+On the expanded 128k set, both candidates reach the final reader on all 1,024 inputs. Changing the condition changes the answer on 12 of 512 pairs. Six pairs pass both versions. At 1M both options reach the reader on all 256 inputs. Folio-Joint answers 122 correctly and completes zero pairs (Table~\ref{tab:distance}).
+
+\textbf{Language at fixed targets.}
+We shift one book's endpoint by multiples of 24k up to 72k in each direction. The seven windows overlap but their scored endings are disjoint. Extending the input to Folio-Joint from 128k to 1M increases loss at all seven endings.
+
+For eighteen other books, we keep the last 128k and prepend 896k from other books. PPL for Folio-Joint rises from 35.38 to 94.81, with higher loss on every book. Folio-LM moves from 33.03 to 36.18 on the same inputs. Both use the same address widths, page limits and positional scoring.
+\end{columnsbody}

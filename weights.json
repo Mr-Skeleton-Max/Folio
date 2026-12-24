@@ -1,0 +1,38 @@
+[
+  {
+    "model": "Folio-Mixed",
+    "sha256": "d390744c99e4d3ffcd71bad5bf16837619f5b511caffc1ff0afca2628f897f90",
+    "path": "block52/exp1/identity-mixed-final.pt",
+    "tensors": 156
+  },
+  {
+    "model": "Full-Mixed",
+    "sha256": "1885ed93df98a5a5b7964c40ac1795aeb5cf560b9062f7719da39072d65d7564",
+    "path": "block50/exp1/full12-mixed-final.pt",
+    "tensors": 98
+  },
+  {
+    "model": "Folio-LM",
+    "sha256": "a72a8cfc3d517c9e5759b0ae6dccb1837159d417b0f009a4feaa95cb31850bdc",
+    "path": "block60/exp1/u4/lm-40960.pt",
+    "tensors": 156
+  },
+  {
+    "model": "Full-LM",
+    "sha256": "bd8295875ed6ebade2c179660de28e291f01c676588915f782d9f15a79577849",
+    "path": "block60/exp1/full12/lm-40960.pt",
+    "tensors": 98
+  },
+  {
+    "model": "Folio-Joint-8k",
+    "sha256": "13a2b5dbc11ee130331c9efc5d464e3fe91a42a70d1857259def6bd34f7a227f",
+    "path": "block62/exp2/joint/mixed-8192.pt",
+    "tensors": 156
+  },
+  {
+    "model": "Folio-Joint",
+    "sha256": "2ead34eb8ca3fe87542bad1996e502e2394a17cab9d8e5dde89f30ebcfdf4f4f",
+    "path": "block64/long/step64.pt",
+    "tensors": 156
+  }
+]

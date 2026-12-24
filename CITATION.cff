@@ -1,0 +1,20 @@
+cff-version: 1.2.0
+message: "Please cite the Folio preprint if you use the code, checkpoints or data."
+title: "Folio: Scaling Context Beyond GPU Memory with SSD-Backed Sparse Attention"
+authors:
+  - family-names: Li
+    given-names: Yuyue
+    affiliation: "National Elite Institute of Engineering, Chongqing University"
+version: 1.0.0
+date-released: 2026-12-24
+license: Apache-2.0
+repository-code: https://github.com/Mr-Skeleton-Max/Folio
+preferred-citation:
+  type: generic
+  title: "Folio: Scaling Context Beyond GPU Memory with SSD-Backed Sparse Attention"
+  authors:
+    - family-names: Li
+      given-names: Yuyue
+  year: 2026
+  doi: 10.5281/zenodo.25587950
+  url: https://zenodo.org/records/25587950

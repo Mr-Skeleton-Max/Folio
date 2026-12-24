@@ -1,0 +1,47 @@
+\begin{center}
+\includegraphics[width=\linewidth]{figures/remote.pdf}
+\captionof{figure}{\textbf{How much does the model read, and which reads matter?} (a) Mean SSD reads per decoding step, including index updates. (b,c) Increase in next-token loss after masking selected rows in the same 1M input. Each pair represents one of seven overlapping windows in a single book. We score disjoint endings. Higher bars indicate a larger contribution from the removed rows.}
+\label{fig:remote}
+\end{center}
+\fulltable{\textbf{Increasing the distance on fixed questions.} We extend the gap between fixed sources and queries in four texts. At each copy step, Folio-Joint receives the true prefix. We count source rows visible to the final reader, correct predictions and error-free passages. Voting groups require four correct answers. For each conditional pair we check whether the prediction changes and whether both answers are correct.}
+\label{tab:distance}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrrrrr@{}}
+\toprule
+ & \multicolumn{3}{c}{64-token copying} & \multicolumn{2}{c}{Five-source voting} & \multicolumn{2}{c}{Conditional selection}\\
+\cmidrule(lr){2-4}\cmidrule(lr){5-6}\cmidrule(lr){7-8}
+Length & Source visible & Correct tokens & Exact passages & Answers & Groups & Changed & Both correct\\
+\midrule
+8k & 4,096/4,096 & 4,094/4,096 & 63/64 & 497/512 & 118/128 & 6/128 & 3/128\\
+128k & 4,096/4,096 & 4,090/4,096 & 59/64 & 471/512 & 96/128 & 2/128 & 1/128\\
+1M & 4,073/4,096 & 4,062/4,096 & 43/64 & 395/512 & 52/128 & 2/128 & 0/128\\
+\bottomrule
+\end{tabular*}
+\closetable
+
+\begin{columnsbody}
+\subsection{Does Long History Help Prediction?}
+\label{sec:lm}
+\textbf{Language pretraining yields similar losses.}
+On held-out PG19 books~\citep{pg19}, \textbf{Folio-LM} reaches 39.49 PPL against 39.95 for full attention. It has lower loss on 46 of 64 books, a 1.14\% reduction in aggregate PPL (paired 95\% interval 0.60--1.65\%). Extending the same 19 endings from 8k to 128k changes PPL from 30.98 to 31.58 for Folio-LM and 30.74 to 31.67 for full attention (Appendix~\ref{app:lm}).
+
+\textbf{Continuous language history helps distant copying.}
+We continue Folio-LM on language and retrieval up to 8k (\mbox{\textbf{Joint-8k}}). Two runs then process the same 64k language inputs with identical 8k retrieval batches. One resets at each 8k boundary. The other carries history and gradients across boundaries and predicts the seven boundary labels. The reset model copies 1/64 passages at 1M. The continuous model copies 43/64 on the same test (Table~\ref{tab:joint}). We call this checkpoint \textbf{Folio-Joint} and freeze it for the following tests.
+
+\textbf{Most source rows remain accessible at 1M.}
+With over 1,040,000 tokens between source and cue, the final reader sees the target row on 99.44\% of copy steps, including rows fetched through neighboring anchors. Folio-Joint predicts 99.17\% of tokens correctly. The 34 errors affect 21 passages, leaving 43 of 64 intact (Table~\ref{tab:distance}).
+
+\columnbreak
+\textbf{Changing the condition rarely changes the answer.}
+Folio-Joint switches answers on 6/128 pairs at 8k and 2/128 at 1M. Both options reach the final reader on all 256 inputs at 1M.
+
+\textbf{Exact copy rates depend on the test set.}
+On another book, with 6--20 token cues and 8--64 token answers, the SSD decoder starts 14/16 answers correctly at 1M and finishes 3/16. Reference replay passes the same three. Across eight lengths, all 128 passage verdicts agree (Table~\ref{tab:replay}).
+
+\textbf{Both readers use distant rows for language modeling.}
+We score seven disjoint endings of one book, each with 1M tokens of history. Masking remote rows after selection and recomputing all subsequent states raises PPL from 33.05 to 55.03 for the first reader and to 45.95 for the second.
+
+\textbf{Distant rows help at 1M even though a shorter input scores better.}
+At fixed 1M input, masking rows older than 128k in both readers raises PPL to 38.78. Limiting reads to 8k raises it to 64.39. Every ending follows this order.
+
+Truncating the input to 128k gives 17.90 PPL. This also rebuilds token states and changes which records compete for index slots. On the same endings, extending the input from 128k to 1M raises PPL from 17.33 to 17.79 for Folio-LM and from 17.90 to 33.05 for Folio-Joint (Table~\ref{tab:stress}). The length penalty varies with training history. One possible cause is a shift in the recurrent states beyond the training horizon. Within that long history, the selected distant rows still reduce loss.
+\end{columnsbody}

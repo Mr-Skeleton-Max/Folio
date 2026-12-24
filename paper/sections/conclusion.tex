@@ -1,0 +1,5 @@
+\section{Conclusion}
+Folio keeps a KV row per position on SSD and learns where to look at every step. At 1M, two blocks read 47.97\,KiB of index pages and 32\,KiB from a 2\,GiB KV archive per step. Writes add 18\,KiB. The model uses rows beyond 128k and decodes $2.35\times$ as fast as full attention.
+
+\section*{Impact Statement}
+Index eviction leaves archived values intact. Session deletion must cover both the index and the archive.

@@ -1,0 +1,7 @@
+\subsection{From Repeated Access to Sparse Reads}
+In one attention head, suppose the retained rows carry softmax mass $1-\epsilon>0$ and all value norms are at most $R$. For fixed scores, the full output is a mixture of the retained and omitted weighted means. The means differ by at most $2R$, so renormalizing the retained rows changes the output by at most $2R\epsilon$. The challenge is to identify these rows without first computing all attention scores.
+
+Native Sparse Attention~\citep{nsa} reports 5,632 token-equivalent reads per attention operation at length 65,536. Its LongBench mean is 0.469 against 0.437 for full attention.
+
+\textbf{Finding and fetching rows.}
+Latent Sparse Attention~\citep{lsa} searches a hierarchy of clusters. SolidAttention~\citep{solid} prefetches likely KV blocks from SSD. MiniMax Sparse Attention 2~\citep{msa} selects blocks two layers ahead. MFlashKV~\citep{mflashkv} keeps a compressed index in HBM. Each Folio block addresses two buckets on SSD per step.

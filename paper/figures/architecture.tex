@@ -1,0 +1,85 @@
+\begin{tikzpicture}[x=1cm,y=1cm,>=Stealth,
+font=\sffamily\small,text=ink,
+h/.style={anchor=west,font=\sffamily\bfseries\small,inner sep=0pt},
+box/.style={draw=ink!60,fill=white,rounded corners=1.4pt,align=center,minimum height=.82cm,inner sep=2pt},
+net/.style={box,fill=blue!5,draw=blue!50!ink},
+idx/.style={box,fill=copper!7,draw=copper!90},
+line/.style={-Stealth,draw=ink,line width=.8pt},
+read/.style={-Stealth,draw=copper,line width=.9pt},
+wr/.style={-Stealth,dashed,draw=ink!70,line width=.75pt},
+small/.style={font=\sffamily\footnotesize,align=center}]
+\node[h] at (0,0) {(a) Two-block causal decoder};
+\node[box,minimum width=2.35cm] (emb) at (1.3,-1.04) {Embedding};
+\node[net,minimum width=3.15cm] (first) at (5,-1.04) {\textbf{Folio block 1}\\[-1pt]\footnotesize Layers 1--6};
+\node[net,minimum width=3.15cm] (second) at (11.63,-1.04) {\textbf{Folio block 2}\\[-1pt]\footnotesize Layers 7--12};
+\node[box,minimum width=2.85cm] (word) at (15.81,-1.04) {Next-token logits};
+\draw[line] (emb)--(first);
+\draw[line] (first)--node[above,small]{reader output}(second);
+\draw[line] (first.south)--++(0,-.33)-| (second.south);
+\node[small,fill=white] at (8.3,-1.78) {pre-norm residual to Ledger};
+\draw[line] (second)--(word);
+\draw[ink!23] (0,-2.18)--(17.4,-2.18);
+\node[h] at (0,-2.55) {(b) One block at decoding step $t$};
+\node[small,anchor=east] at (17.4,-2.55) {Compute and page lookup proceed in parallel after layer 2};
+\fill[blue!3] (0,-2.91) rectangle (17.4,-5.11);
+\fill[copper!5] (0,-5.33) rectangle (17.4,-7.63);
+\node[h,text=blue!55!ink] at (.2,-3.21) {Accelerator};
+\node[net,minimum width=2.56cm] (state) at (1.51,-4.14) {Token state\\[-1pt]\footnotesize four scales};
+\node[net,minimum width=2.03cm] (led) at (4.32,-4.14) {Ledger\\[-1pt]\footnotesize last occurrences};
+\draw[line] (state)--(led);
+\foreach \x/\i in {6.96/3,8.96/4,10.96/5}{
+ \node[net,minimum width=1.51cm] (w\i) at (\x,-4.14) {SWA\\[-1pt]\footnotesize layer \i};
+}
+\draw[line] (led)--(w3);
+\draw[line] (w3)--(w4);
+\draw[line] (w4)--(w5);
+\node[net,minimum width=2.68cm] (r) at (15.64,-4.14) {\textbf{Sparse reader}\\[-1pt]\footnotesize layer 6};
+\draw[line] (w5)--node[above,small]{query + local KV}(r);
+\node[small] at (8.93,-3.22) {Sliding-window attention (SWA)};
+\node[h,text=copper] at (4.2,-5.69) {Host and SSD};
+\node[small,anchor=west] at (.12,-4.93) {Embeddings};
+\draw[read] (1.56,-5.15)--node[left,small,pos=.5,xshift=1pt]{4-token\\key}(1.56,-6.24);
+\node[small,anchor=west] at (2.82,-5.24) {24-position state query};
+\node[box,minimum width=2.82cm] (a) at (1.75,-6.65) {Bucket addresses\\[-1pt]\footnotesize content + history};
+\node[idx,minimum width=3.16cm] (b) at (5.65,-6.65) {\textbf{SSD index}\\[-1pt]\footnotesize $3+1$ bucket pages};
+\node[box,minimum width=3.02cm] (rank) at (9.65,-6.65) {Rank $\leq64$ records\\[-1pt]\footnotesize distinct page IDs};
+\node[idx,minimum width=3.35cm] (kv) at (15.45,-6.65) {\textbf{SSD archive}\\[-1pt]\footnotesize four positions / page};
+\draw[read] (5.78,-4.14) --(5.78,-4.89) -| (2.65,-5.20) --(2.65,-6.24);
+\fill[copper] (5.78,-4.14) circle (.047);
+\draw[read] (a)--(b);
+\draw[read] (b)--(rank);
+\draw[read] (rank)--node[above,small]{up to 4 pages}(kv);
+\draw[read] (15.95,-6.24)--node[right,small]{remote\\KV}(15.95,-4.55);
+\draw[wr] (12.57,-4.14)--(12.57,-5.62)--(14.36,-5.62)--(14.36,-6.24);
+\node[small,anchor=east] at (12.51,-5.60) {append current KV};
+\draw[wr] (a.south)--++(0,-.32)-|(b.south);
+\node[small,fill=copper!5] at (3.65,-7.38) {delayed write};
+\node[h] at (0,-8.14) {(c) A query at $t=160$};
+\node[small,anchor=east] at (17.4,-8.14) {Example with four noncontiguous pages and a 64-token lookback};
+\foreach \start/\x/\anchor in {8/.08/10,32/3.07/34,64/6.06/66,92/9.05/94}{
+  \node[small] at (\x+1.25,-8.69) {anchor \anchor};
+  \foreach \i in {0,...,3}{
+    \pgfmathtruncatemacro{\j}{\start+\i}
+    \ifnum\i=3 \def\shade{copper!30}\else\def\shade{copper!6}\fi
+    \draw[fill=\shade,draw=copper] (\x+\i*.625,-8.98) rectangle ++(.625,-.55) node[midway,small]{\j};
+  }
+}
+\foreach \x in {2.82,5.81,8.8}{\node at (\x,-9.24) {$\cdots$};}
+\draw[fill=blue!7,draw=blue!55!ink] (11.55,-8.98) rectangle (17.3,-9.53) node[midway]{96 \quad 97 \quad $\cdots$ \quad 159 \quad 160};
+\node[small,text=copper] at (5.81,-9.91) {16 remote rows};
+\node[small,text=blue!55!ink] at (14.4,-9.91) {65 local rows};
+\draw[ink!23] (0,-10.27)--(17.4,-10.27);
+\node[h] at (0,-10.66) {(d) Reader output};
+\node[small,anchor=east] at (17.4,-10.66) {The first head also carries distant token identity directly to the output};
+\node[net,minimum width=2.95cm] (vals) at (1.63,-11.48) {Weighted values\\[-1pt]\footnotesize four heads};
+\node[box,minimum width=3.75cm] (ff) at (6.28,-11.48) {Projection + feed-forward\\[-1pt]\footnotesize residual at each step};
+\node[box,minimum width=2.32cm] (norm) at (10.72,-11.48) {RMS norm};
+\node[draw=pine,circle,inner sep=1pt,text=pine] (sum) at (13.61,-11.48) {$+$};
+\node[net,minimum width=2.35cm] (out) at (16.04,-11.48) {Block output};
+\draw[line] (vals)--(ff);
+\draw[line] (ff)--(norm);
+\draw[line] (norm)--(sum);
+\draw[line] (sum)--(out);
+\draw[draw=pine,line width=.9pt,-Stealth] (vals.south)--++(0,-.38)-|(sum.south);
+\node[small,text=pine,fill=white] at (7.73,-12.26) {head 1, remote sum $\times$ learned gain};
+\end{tikzpicture}
