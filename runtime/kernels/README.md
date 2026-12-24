@@ -1,0 +1,86 @@
+# Folio kernels
+
+[Architecture](../../docs/Folio-architecture.png) · [Paper experiments](../../docs/reproduce.md) · [Port validation](../../docs/backends.md)
+
+The two-block Folio model shares the published 156-tensor state dictionary across backends. The accelerator code is grouped by operation here. The original numbered experiment directories retain compatibility links for existing loaders and build commands. Clone with symbolic links enabled.
+
+## Choose a backend
+
+| Component | Ascend 910B3 | NVIDIA CUDA | Apple Silicon MPS |
+|---|---|---|---|
+| Two U4 blocks and shared embedding | [ResidualStack](../block51/residual51.py) | [Folio](model.py) | [Folio](model.py) |
+| Token state and 24-position pooling | [state](ascend/state), [alignment](ascend/alignment) | PyTorch segmented scan | PyTorch segmented scan |
+| Ledger attention | [split horizon](../block44/rotate44.py), CANN | Tiled PyTorch SDPA | Tiled PyTorch SDPA |
+| Candidate lookup | [routing](ascend/routing) | [Sorted buckets](route.py) | [Sorted buckets](route.py) |
+| Candidate dot products and gradients | [matching](ascend/matching) | [CUDA](cuda/matching.cu) | [Metal](mps/matching.metal) |
+| Sliding window and joint reader | [window](ascend/window), [stack](ascend/stack), [prefill](ascend/reader), [decode](ascend/decode) | [CUDA forward and backward](cuda/reader.cu) | [Metal forward and backward](mps/reader.metal) |
+| On-device gradient updates | [Training](../block52/train52.py) | [AdamW example](train_step.py) | [AdamW example](train_step.py) |
+| Long training with host-memory replay | [engine](../block57/engine57.py), [backward](ascend/backward), [DMA](ascend/replay) | Resident training only | Resident training only |
+| External index and KV | [SSD prefill](ascend/ssd), [Linux AIO](ascend/io) | [Stream](stream.py), Linux AIO or POSIX | [Stream](stream.py), POSIX |
+
+The CUDA and Metal kernels handle 4 heads of width 64. They read 65 local rows and up to 16 remote rows, apply the age decay to the positional half of each dot product and normalize jointly. A second output carries the first head's remote contribution. The backward kernels include its gradient and accumulate gradients from repeated KV locations. Candidate matching computes three local dot products and one state dot product without expanding a query × 64 × 240 tensor. The [learned mixture and confidence](../block42/model42.py) are shared with Ascend.
+
+## Build and run CUDA or MPS
+
+Use a BF16-capable NVIDIA GPU with Linux, PyTorch, a matching CUDA toolkit including nvcc and a C++17 compiler, or an Apple Silicon Mac with PyTorch exposing torch.mps.compile_shader and the Xcode command line tools. The [validation notes](../../docs/backends.md) record tested versions. Run from the repository root with the appropriate PyTorch already installed.
+
+```bash
+python3 -m pip install numpy huggingface_hub
+python3 fetch.py mixed
+cd runtime
+source env.sh
+device=cuda             # use device=mps on macOS
+bash build.sh "$device"
+python3 -m kernels.check "$device"
+python3 -m kernels.evaluate "$device" --texts 64
+python3 -m kernels.train_step "$device" --length 8192
+python3 -m kernels.check_stream "$device" --direct
+```
+
+The checks cover repeated rows, both attention outputs, matcher gradients, publication delay and FIFO wraparound. The evaluation uses the 1,024 held-out 8k passages with gold prefixes. The update uses shifted language tokens and leaves checkpoint files untouched. The stream check compares the final 64 queried steps of the first text with a resident forward pass. Try `--tile 253` to exercise unaligned tile boundaries.
+
+For a smaller test use `--length 1024`. For the unfused PyTorch comparison run `python3 -m kernels.evaluate "$device" --reference --length 1024`. Resident evaluation and training hold activations on device. Use Stream for long histories. CUDA targets the visible GPU by default. Set CUDA_ARCH=sm_89 for an offline Ada build.
+
+## External storage
+
+[host/index.cpp](host/index.cpp) implements the same quantization, 66-step publication delay, three rotating local buckets, state bucket, distinct-page ranking and historical page fetch for all three backends. Stream dispatches this transaction to a worker before the three sliding-window layers. It appends BF16 KV in four-row pages. Each stream owns a private temporary directory, with two 1 GiB sparse index files and 2 KiB of KV per token across both blocks. The tail of each unfinished page stays in memory. The current port allocates a dense 32,000-entry state table per block (four 96-channel statistics and one 96-channel trace in FP32). Ledger retains live rows and the local window. The full deep KV history and index records stay in the files. Allow at least 5 GiB of free space for a 1M run. The session removes its temporary files on close.
+
+Set FOLIO_SSD to a writable local SSD directory. The default is the current working directory on CUDA and MPS. `--direct` requests O_DIRECT and Linux native AIO on Linux or F_NOCACHE on macOS. Omit the flag for buffered POSIX access. The counters measure application page traffic. Filesystem and device caching can affect timings.
+
+```bash
+# Inside runtime, after the build above
+(cd .. && python3 fetch.py joint)
+python3 -m kernels.bench "$device" --direct --k 8
+# Increase --k through 16, 32, 64, 128, 256, 512 or 1024.
+```
+
+Each interval feeds 256 real PG19 tokens individually after prefill. To feed model predictions back into the stream, use the token-ID API below with a nonempty prompt. The weights use the published vocabulary of 32,000 entries.
+
+```python
+from kernels.model import load
+from kernels.stream import Stream
+
+def generate(ids, folder, device="cuda", count=32):
+    model = load("block64/long/step64.pt", device)
+    with Stream(model, folder, direct=True) as stream:
+        stream.prefill(ids[:-1])
+        token = int(ids[-1])
+        for _ in range(count):
+            token = int(stream.step(token).argmax())
+            yield token
+```
+
+## Ascend reproduction and controls
+
+From runtime with CANN loaded, run `source env.sh` and `bash build.sh ascend`. The default `bash build.sh` keeps the same backend. Set FOLIO_SSD and FOLIO_DEVICE as described in the [reproduction guide](../../docs/reproduce.md).
+
+| Purpose | Command inside runtime |
+|---|---|
+| Published SSD speed intervals, 8k to 1M | `python kernels/ascend/ssd/measure_scan.py 0 1024` |
+| Earlier SSD path and free generation | `python block65/serve.py 0 folio free 1024` |
+| Full attention speed | `python block65/serve.py 0 full speed 1024` |
+| Full device-resident index control | `python kernels/ascend/resident/measure70.py` |
+| Compact device directory control | `python kernels/ascend/directory/measure71.py 1024` |
+| 128k precision controls | `python kernels/ascend/codec/check73.py 0 0-16 1-8 1-4` |
+
+Build the last three controls with `bash build.sh ascend experiments`. The first two controls in that set use device 0. Their index layouts differ from the SSD path used for the main results.

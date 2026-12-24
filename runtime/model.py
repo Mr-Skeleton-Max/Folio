@@ -1,7 +1,6 @@
 import torch
-import torch_npu
 from horizon import pos
-from stack import Stack, linear, norm, prepare, transfer
+from stack import swiglu, Stack, linear, norm, prepare, transfer
 from torch import nn
 from torch.nn import functional as F
 W = 64
@@ -43,6 +42,6 @@ class Model(nn.Module):
     def finish(self, x, y):
         layer = self.net.layers[-1]
         z = x + linear(y.view_as(x), layer.out)
-        y = torch_npu.npu_swiglu(linear(norm(z, layer.ffn), layer.gate), dim=-1)
+        y = swiglu(linear(norm(z, layer.ffn), layer.gate), dim=-1)
         z = z + linear(y, layer.down)
         return linear(norm(z, self.net.final), self.net.embed).float()

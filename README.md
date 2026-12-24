@@ -9,7 +9,7 @@
 
 How much history must a model read to generate one token? Folio stores the index and deep key–value archive on SSD. Each block predicts two addresses, ranks at most 64 candidate records and fetches up to four KV pages. Three local attention layers run while the pages are in flight. The two-block model reads **at most 80 KiB per decoding step**, including index maintenance.
 
-[Read the paper](paper/Folio_Preprint_v1.pdf) · [Reproduce the experiments](docs/reproduce.md) · [Inspect the architecture](runtime/block51/residual51.py) · [Trace a disk read](runtime/block53/stream53.py)
+[Read the paper](paper/Folio_Preprint_v1.pdf) · [Reproduce the experiments](docs/reproduce.md) · [Kernels for Ascend, CUDA and Metal](runtime/kernels/README.md) · [Inspect the architecture](runtime/block51/residual51.py) · [Trace a disk read](runtime/block53/stream53.py)
 
 ![Folio architecture and the pages read by one query](docs/Folio-architecture.png)
 
@@ -39,7 +39,27 @@ python3 fetch.py mixed
 python3 runtime/inspect_copy.py
 ```
 
-The last command reconstructs 1,024 held-out passages and verifies the 65,536 target labels on CPU. To run both models on an Ascend 910B with a matching PyTorch, torch_npu and CANN environment, continue with
+The last command reconstructs 1,024 held-out passages and verifies the 65,536 target labels on CPU. Choose one backend below.
+
+### NVIDIA CUDA and Apple Silicon
+
+Install PyTorch for your device and a C++17 compiler. CUDA also requires nvcc. The MPS build compiles Metal shaders through PyTorch. Both ports load the published Folio checkpoints, support gradient updates and stream the index and KV from disk.
+
+```bash
+cd runtime
+source env.sh
+device=cuda  # set device=mps on macOS
+bash build.sh "$device"
+python3 -m kernels.check "$device"
+python3 -m kernels.evaluate "$device" --texts 64
+python3 -m kernels.check_stream "$device" --direct
+```
+
+[Kernel map and generation example](runtime/kernels/README.md) · [Port validation and tested configurations](docs/backends.md)
+
+### Ascend 910B
+
+With a matching PyTorch, torch_npu and CANN environment, run the original experiments from the repository root.
 
 ```bash
 cd runtime
@@ -48,7 +68,7 @@ bash build.sh
 python evaluate.py 0
 ```
 
-Use `python3 fetch.py joint` from the repository root for the SSD path or `python3 fetch.py all` for all six checkpoints and the experimental inputs. The [reproduction guide](docs/reproduce.md) covers native dependencies, training, SSD setup and the matched baselines. This release uses token IDs and custom Ascend code. The CPU checks cover inputs and reported measurements.
+Use `python3 fetch.py joint` from the repository root for the SSD path or `python3 fetch.py all` for all six checkpoints and the experimental inputs. The [reproduction guide](docs/reproduce.md) covers native dependencies, training, SSD setup and the matched baselines. The paper's long-sequence training with host-memory replay uses Ascend. The CUDA and MPS training paths keep activations on device.
 
 ## Citation
 

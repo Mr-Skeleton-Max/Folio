@@ -1,18 +1,9 @@
 #!/usr/bin/env bash
-set -euo pipefail
+set -eu
 cd "$(dirname "$0")"
-: "${ASCEND_HOME_PATH:?Load the Ascend CANN environment before building}"
-gcc -O3 -fPIC -shared block33/io33.c -o block33/libio33.so
-for v in 35 44 45 46 47 53 57; do
-    bash "block$v/ascend/build.sh"
-done
-bash block35/ascend/queue.sh
-bash block57/ascend/queue.sh
-bash block53/serve/build.sh
-bash block54/dma.sh
-flags=(-std=c++17 -O3 -fPIC -shared -mcpu=native -pthread)
-for lib in ordinal rank53 tapeops; do
-    g++ "${flags[@]}" "block53/$lib.cpp" -o "block53/lib$lib.so"
-done
-g++ "${flags[@]}" block54/queue.cpp -o block54/lib54.so
-g++ "${flags[@]}" block56/rows.cpp -o block56/librows56.so
+case "${1:-ascend}" in
+    ascend) bash kernels/ascend/build.sh "${2:-}" ;;
+    cuda) bash kernels/host/build.sh && bash kernels/cuda/build.sh ;;
+    mps) bash kernels/host/build.sh && python3 -c 'from kernels.reader import metal; metal()' ;;
+    *) echo 'usage: bash build.sh [ascend [experiments]|cuda|mps]' >&2; exit 2 ;;
+esac

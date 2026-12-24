@@ -5,10 +5,17 @@ from functools import lru_cache
 
 import torch
 import torch.nn.functional as F
-import torch_npu
 from torch import nn
 
 from horizon import Layout, plan
+
+
+try:
+    import torch_npu
+except ModuleNotFoundError as exc:
+    if exc.name != "torch_npu":
+        raise
+    torch_npu = None
 
 
 def setup(card):
@@ -18,11 +25,21 @@ def setup(card):
 
 
 def norm(x, w):
+    if x.device.type != "npu":
+        z = x.float()
+        return (z * (z.square().mean(-1, keepdim=True) + 1e-6).rsqrt() * w).to(x.dtype)
     return torch_npu.npu_rms_norm(x.contiguous(), w.to(x.dtype), epsilon=1e-6)[0]
 
 
 def linear(x, layer):
-    return F.linear(x, layer.weight.bfloat16())
+    return F.linear(x, layer.weight.bfloat16() if x.device.type == "npu" else layer.weight.to(x.dtype))
+
+
+def swiglu(x, dim=-1):
+    if x.device.type == "npu":
+        return torch_npu.npu_swiglu(x, dim=dim)
+    a, b = x.chunk(2, dim)
+    return F.silu(a) * b
 
 
 class Block(nn.Module):

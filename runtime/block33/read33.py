@@ -2,9 +2,8 @@
 head through the final normalization without diluting its direction in the FFN."""
 
 import torch
-import torch_npu
 from torch.nn import functional as F
-from stack import linear, norm
+from stack import swiglu, linear, norm
 from model33 import Block33
 
 
@@ -28,7 +27,7 @@ class Carry(Block33):
     def combine(self, x, y, cold):
         layer = self.net.layers[-1]
         z = x + linear(y.view_as(x), layer.out)
-        f = torch_npu.npu_swiglu(linear(norm(z, layer.ffn), layer.gate), dim=-1)
+        f = swiglu(linear(norm(z, layer.ffn), layer.gate), dim=-1)
         z = norm(z + linear(f, layer.down), self.net.final)
         z = z.float() + F.pad(cold * self.gain / 0.16, (0, 192))
         vocab = self.net.embed.weight

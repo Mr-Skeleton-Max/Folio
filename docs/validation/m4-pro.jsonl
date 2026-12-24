@@ -1,0 +1,3 @@
+{"device": "mps", "direct": true, "k": 8, "prefill_tps": 1091.6270281053442, "decode_tps": 10.057323321478176, "ce": 3.426339626312256, "index_kib": 11.453125, "kv_kib": 10.25, "live_mib": 363.38134765625}
+{"device": "mps", "direct": true, "k": 16, "prefill_tps": 756.00083702134, "decode_tps": 10.168987856074622, "ce": 3.7500429153442383, "index_kib": 14.0625, "kv_kib": 14.140625, "live_mib": 389.89697265625}
+{"device": "mps", "direct": true, "k": 32, "prefill_tps": 607.7588578635108, "decode_tps": 10.395731857670027, "ce": 3.6706039905548096, "index_kib": 18.921875, "kv_kib": 21.90625, "live_mib": 389.39697265625}

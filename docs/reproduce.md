@@ -10,6 +10,10 @@ The paper uses two six-layer blocks with a shared vocabulary embedding and a con
 | How do gradients cross chunks? | [Backward pass](../runtime/block57/engine57.py) | Appendix G |
 | How do the systems compare? | [Matched inputs](../paper/data/74_steps.csv) and [SSD measurements](../paper/data/70_intervals.json) | Tables 12 and 14 |
 
+## Backends
+
+For the CUDA and MPS implementations, see the [kernel guide](../runtime/kernels/README.md) and [validation results](backends.md). The commands below reproduce the Ascend experiments.
+
 ## Environment
 
 Use a Linux Arm64 Ascend host with a 910B3, the matching driver and CANN toolkit, PyTorch and torch_npu (the training host used PyTorch 2.1.0), NumPy, Python 3.10, CMake, GCC and G++. Load the vendor environment first. The build uses ASCEND_HOME_PATH, the Ascend C compiler, PyTorch headers and the C++ ABI of the installed framework. Run from a fresh checkout. Use a separate checkout for scratch training to avoid collisions with downloaded weights.
@@ -44,10 +48,12 @@ For SSD tests choose a local SSD directory that supports Linux direct I/O and na
 ```bash
 export FOLIO_SSD=/path/to/local/ssd
 export FOLIO_DEVICE=sda
-python block65/serve.py 0 folio speed 1024
+python kernels/ascend/ssd/measure_scan.py 0 1024
 python block65/serve.py 0 full speed 1024
 python block65/serve.py 0 folio free 1024
 ```
+
+The [optimized SSD entry](../runtime/kernels/ascend/ssd/measure_scan.py) installs the aligned token-state scan, tiled index transaction and fused lower reader before entering the original benchmark harness. It corresponds to the SSD rows of [70_intervals.json](../paper/data/70_intervals.json). The older command `python block65/serve.py 0 folio speed 1024` selects the earlier engine recorded in [65_speed.csv](../paper/data/65_speed.csv). Keep the free-generation command on its original engine.
 
 Use 8 in place of 1024 for a short smoke run. Speed mode feeds identical real tokens. Free mode asks sixteen questions at each length, keeping generated answers in the stream. The file traffic counters cover application reads and writes. Hardware sector counters also observe other work on the same device.
 
@@ -93,6 +99,6 @@ python -u block62/continue62.py 1 task paired > block62/paired/task.log
 wait "$first"
 ```
 
-See [the extension](../runtime/block64/joint.py), [the sample order](../runtime/block64/order.json) and [the paper archive](../paper/README.md). Experimental numbers are from the original Ascend runs. The release checks on macOS covered the snapshot tables, input reconstruction and checkpoint structure. Native compilation and timings require Ascend hardware.
+See [the extension](../runtime/block64/joint.py), [the sample order](../runtime/block64/order.json) and [the paper archive](../paper/README.md). Experimental numbers are from the original Ascend runs. The matched timings in the paper require the Ascend stack.
 
 In a separate fresh checkout run `python3 fetch.py extension` to fetch the 8k starting weights and data. After the same environment setup and build, run `python block64/joint.py 0 long` in runtime. Use `reset` instead of `long` for the eight independent 8k language segments per update.

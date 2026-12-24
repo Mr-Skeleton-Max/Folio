@@ -1,0 +1,8 @@
+{"device": "cuda", "direct": true, "k": 8, "prefill_tps": 3444.180360338829, "decode_tps": 50.18070513726259, "ce": 3.423672676086426, "index_kib": 11.578125, "kv_kib": 10.375, "peak_mib": 250.22216796875}
+{"device": "cuda", "direct": true, "k": 16, "prefill_tps": 3572.52897725763, "decode_tps": 50.77995442030627, "ce": 3.751694917678833, "index_kib": 14.03125, "kv_kib": 14.078125, "peak_mib": 252.95166015625}
+{"device": "cuda", "direct": true, "k": 32, "prefill_tps": 3603.6562987799457, "decode_tps": 50.11736491106292, "ce": 3.669950008392334, "index_kib": 19.03125, "kv_kib": 21.921875, "peak_mib": 256.4736328125}
+{"device": "cuda", "direct": true, "k": 64, "prefill_tps": 3518.740161971293, "decode_tps": 50.181018493748006, "ce": 4.062431812286377, "index_kib": 23.484375, "kv_kib": 29.109375, "peak_mib": 264.13720703125}
+{"device": "cuda", "direct": true, "k": 128, "prefill_tps": 3510.74446288463, "decode_tps": 50.677134383791724, "ce": 3.892716646194458, "index_kib": 30.421875, "kv_kib": 31.53125, "peak_mib": 271.3974609375}
+{"device": "cuda", "direct": true, "k": 256, "prefill_tps": 3681.2564226649533, "decode_tps": 46.29093233376124, "ce": 4.435825347900391, "index_kib": 39.71875, "kv_kib": 31.984375, "peak_mib": 279.73291015625}
+{"device": "cuda", "direct": true, "k": 512, "prefill_tps": 3945.991586814073, "decode_tps": 45.13980097639263, "ce": 4.713221549987793, "index_kib": 46.21875, "kv_kib": 32.0, "peak_mib": 286.37158203125}
+{"device": "cuda", "direct": true, "k": 1024, "prefill_tps": 4121.988223799182, "decode_tps": 49.880962488939154, "ce": 2.7982144355773926, "index_kib": 47.96875, "kv_kib": 32.0, "peak_mib": 293.1650390625}

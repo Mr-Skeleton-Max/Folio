@@ -22,3 +22,6 @@ paper/output/pdf/
 /nightbooks.json
 /crossbooks.json
 runtime/out/
+*.o
+runtime/kernels/ascend/directory/aio71.c
+runtime/kernels/ascend/codec/aio73.c

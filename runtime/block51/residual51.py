@@ -1,10 +1,9 @@
 """Block48 plus one continuous residual before the upper Ledger layer."""
 
 import torch
-import torch_npu
 from torch import nn
 from torch.nn import functional as F
-from stack import norm, linear
+from stack import swiglu, norm, linear
 from model42 import Model, enable
 
 
@@ -13,7 +12,7 @@ class Lower(Model):
     def combine(self, x, y, cold):
         layer = self.net.layers[-1]
         z = x + linear(y.view_as(x), layer.out)
-        f = torch_npu.npu_swiglu(linear(norm(z, layer.ffn), layer.gate), dim=-1)
+        f = swiglu(linear(norm(z, layer.ffn), layer.gate), dim=-1)
         raw_residual = z + linear(f, layer.down)
         z = norm(raw_residual, self.net.final)
         return (

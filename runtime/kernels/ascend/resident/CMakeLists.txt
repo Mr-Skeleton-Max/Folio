@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.16)
+project(block70 LANGUAGES CXX C)
+set(SOC_VERSION Ascend910B3)
+set(RUN_MODE npu)
+set(ASCEND_CANN_PACKAGE_PATH "$ENV{ASCEND_HOME_PATH}")
+include(${ASCEND_CANN_PACKAGE_PATH}/compiler/tikcpp/ascendc_kernel_cmake/ascendc.cmake)
+ascendc_library(ledger70 SHARED ledger70.cpp)
