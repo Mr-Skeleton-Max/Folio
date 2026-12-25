@@ -103,12 +103,27 @@ def build(t):
     else:
         keys = np.concatenate((prev, np.arange(s, s + n)))
         expires = t.ends[keys]
-        flat = ix.clamp_min(0).long().flatten()
-        pos = t.upload(torch.from_numpy(keys))
-        old = pos.index_select(0, flat).view(-1, width)
-        last = t.upload(torch.from_numpy(expires)).index_select(0, flat).view(-1, width)
+        if getattr(t, "matrix_replay", False) == "direct":
+            # Positions and expiries are exact in FP32 for the supported
+            # stream lengths (up to 2**24 tokens). Gather each pair once.
+            flat = ix.clamp_min(0).flatten()
+            pair = t.upload(
+                torch.from_numpy(np.stack((keys, expires), 1).astype(np.float32))
+            )
+            packed = pair.index_select(0, flat).view(-1, width, 2)
+            old, last = packed.permute(2, 0, 1).contiguous().unbind()
+            at = pair[-n:, 0]
+        else:
+            flat = ix.clamp_min(0).long().flatten()
+            pos = t.upload(torch.from_numpy(keys))
+            old = pos.index_select(0, flat).view(-1, width)
+            last = (
+                t.upload(torch.from_numpy(expires))
+                .index_select(0, flat)
+                .view(-1, width)
+            )
+            at = pos[-n:]
         last = last.masked_fill(ix < 0, -1)
-        at = pos[-n:]
     queries = at.view(-1, 512, 1).float()
     if getattr(t, "matrix_replay", False) == "direct":
         from kernels.ascend.train.native import launch

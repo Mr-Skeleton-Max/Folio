@@ -475,7 +475,7 @@ def attention(layer, x, layout):
         tape.put(i, kv if i == 1 else kv[-64:], tail=i != 1)
         if len(g.prev):
             kv = torch.cat((tape.get(i, g.prev if i == 1 else None), kv))
-        by_head = tape.matrix_replay == "direct" and tape.length == ROWS
+        by_head = tape.matrix_replay == "direct"
         if by_head:
             from scatter57 import heads
 
@@ -510,12 +510,12 @@ def attention(layer, x, layout):
                 sparse_mode=1,
                 inner_precise=1,
             )[:3]
-            if by_head:
-                y = y.transpose(1, 2).contiguous()
             if save:
                 # The fused gradient needs the attention output, maximum and
                 # denominator. Rebuild Q/K/V with the original halo on replay.
                 tape.windows[tag] = tape.host_checkpoint(y, mx, den)
+        if by_head:
+            y = y.transpose(1, 2).contiguous()
     if tape.matrix_replay == "direct":
         return queued.Post.apply(
             x,

@@ -143,6 +143,8 @@ From runtime with CANN loaded, run `source env.sh` and `bash build.sh ascend`. T
 | Compact device directory control | `python kernels/ascend/directory/measure71.py 1024` |
 | 128k precision controls | `python kernels/ascend/codec/check73.py 0 0-16 1-8 1-4` |
 
+The [cross-tile state benchmark](../../docs/ascend-training.md#cross-tile-state-and-history-layout) compares 32k and 1M updates with the same history budget. When upgrading from `05c2cec`, rebuild with `bash kernels/ascend/train/build.sh` from `runtime`, then run `python -m kernels.ascend.train.verify 0 carry` to compare incoming and outgoing state gradients.
+
 The [matched 8k and 32k benchmark](../../docs/ascend-training.md#continuous-32k-training) times complete optimizer steps with the resident state scan and variable-width Ledger attention. After updating from `3d01a0e`, rebuild with `bash build.sh ascend` from `runtime`. The new path uses all three updated libraries for host layout, head-major transfers and the state scan. Run `python -m kernels.ascend.train.lengths 0` on one device and add `--reverse` to swap run order.
 
 The [head-major replay measurements](../../docs/ascend-training.md#head-major-ledger-replay) compare Ledger forward and backward kernels in `3d01a0e` with `3def1aa`.

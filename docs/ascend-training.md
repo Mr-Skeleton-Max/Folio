@@ -127,6 +127,54 @@ A second, single-board diagnostic kept all activations on the device. At 32k the
 
 For length scaling within the standard streaming policy, the 1M endpoint below retains 87.0% of its matched 32k baseline. As a separate comparison across implementations, 57,071 at 1M is 29.9% of the specialized 8k rate above.
 
+### Cross-tile state and history layout
+
+At 1,048,576 tokens, two-block Folio trained at **118,855 tokens/s** per Ascend 910B3, up **2.59%** from `05c2cec`. Mean wall time fell from 9.051 to 8.822 seconds. The new path was faster on 15 of the 16 matched board and input pairs. At the measured 32k rate, 80% retention would require 144,811 tokens/s at 1M, or 7.24 seconds per update.
+
+[Updates and numerical comparisons](validation/train-910b3-carry.jsonl) · [State kernel](../runtime/kernels/ascend/train/state.cpp) · [State derivative](../runtime/kernels/ascend/train/state.py) · [Ledger layout](../runtime/block57/layout57.py) · [Attention replay](../runtime/kernels/ascend/train/stream_matrix.py)
+
+| Run | 32k tok/s | 1M tok/s | Retention | 1M peak GiB |
+|---|---:|---:|---:|---:|
+| 05c2cec, pooled | 181,929 | 115,852 | 63.68% | 20.52 |
+| New, board 0 | 180,740 | 117,360 | 64.93% | 20.37 |
+| New, board 1 | 181,288 | 120,389 | 66.41% | 20.37 |
+| New, pooled | 181,014 | 118,855 | 65.66% | 20.37 |
+
+**Protocol.** We repeated the [continuous 32k training](#continuous-32k-training) endpoint test with one warmup per board and length, followed by 40 updates at 32k and eight at 1M on each of two independent 910B3s. One board started at 1M and the other at 32k. Board, step, length, input digest and history budget matched the previous run for all 100 records. Rates divide input tokens by summed wall time. Each 1M update differentiates all 1,048,575 targets, including those across tile boundaries, clips gradients and performs one AdamW update. Device synchronization is included. All comparisons use the same 11 GiB history allowance. Host checkpoints at 1M occupy 6,944 MiB per step in both endpoint runs.
+
+**Within-process crossover.** Each board ran both paths at 1M in the same process, resetting the checkpoint and optimizer for each arm. Board 0 started with the new path and board 1 with the previous path. We switched the state scan, history layout and attention functions together, using the same rebuilt native library throughout. With one warmup and four timed updates per arm per board, the previous path reached 117,102 tokens/s and the new path 122,056 (+4.23%). This separate run is excluded from the table.
+
+**Work per token.** We reconstructed Ledger lifetimes from all 40 timed 32k sequences and eight timed 1M sequences. Input digests matched the endpoint records on both boards. The 512-query unions include rows visible to any query in the group. The scheduled widths include padding to a multiple of 64. A standalone 32k update uses four bands. Each tile in a multi-tile update uses one width.
+
+| Mean keys per query | 32k | 1M |
+|---|---:|---:|
+| Causally visible | 2,786 | 11,433 |
+| Union in the query group | 3,262 | 11,941 |
+| Scheduled width | 3,749 | 12,173 |
+
+For a first-order estimate, count one multiply-add as two operations. Let P = 16,575,398, d = 256 and W be the scheduled Ledger width. Approximate the parameter products by 6P per token, including the shared output projection. The query-key and attention-value products of two Ledger layers add 2kdW. Here k = 12 covers forward and both input gradients, while k = 14 additionally counts one score recomputation in backward. Add 6kd × 576 for the six padded windows and 2 × 12d × 144 for the two joint readers. The resulting 32k-to-1M work ratio is 69.8–72.1%.
+
+For the 31 replayed tiles, a proxy for the extra parameter products is 2 × (P − 32000d − d² − 3d × 704) × 31/32, about 15.1 million operations per token. This excludes the vocabulary projection and the upper reader output projection and feed-forward stage skipped during the prefix pass. The attention results saved for backward are counted once. Including this replay term gives **64.9–66.7%** throughput retention at equal effective operations per second. This sensitivity estimate omits explicit costs for routing, scans, softmax, transfers and synchronization. It depends on the data, model width and implementation. The measured 65.66% includes those costs.
+
+**What changed.** The step processes 32 tiles of 32,768 tokens. For every token type, the first occurrence in a tile reads its initial state from the previous producer. The fused scan combines that state with the current write in its first stage. Its reverse consumes two independent gradients, one from local reads and the other from later tiles. For each occurrence, the write gradient equals the incoming gradient from future tiles plus the contribution propagated from the following occurrence within the tile. The fused gradient kernel computes the derivatives for the input, rate and initial state together. A separate pilot checkpointed the inclusive states on the host. That increased the payload to 10,664 MiB per update. The final path recomputes those states.
+
+Ledger now gathers position and expiry together. FP32 exactly represents the integer positions through the supported sequence limit. The mask still excludes future and expired rows. Sliding-window replay saves its attention result in head-major order and feeds it directly to the native gradient. The three short pilot comparisons in the record use different step counts and placements. They are excluded from the endpoint figures.
+
+**Checks.** The 64k zero-budget case and the 128k and 1M cases at 11 GiB preserved every selected page slot. At 1M, the loss differed by 1.19e-7 and the relative gradient difference was 0.0197%. The separate scan check uses random initial states, independent gradients on both outputs and reset periods of 1, 33, 1,025 and 32,768 for both the single write gate and four fixed rates. Both forward outputs matched exactly. The largest relative gradient difference was 8.38e-7.
+
+Rebuild the Ascend training library from the runtime directory with CANN loaded, then run the checks and benchmark.
+
+```bash
+source env.sh
+bash kernels/ascend/train/build.sh
+python -m kernels.ascend.train.verify 0 carry
+python -m kernels.ascend.train.stream 0 folio check-direct 64 1 0
+python -m kernels.ascend.train.stream 0 folio check-direct 128 1 11264
+python -m kernels.ascend.train.stream 0 folio check-direct 1024 1 11264
+python -m kernels.ascend.train.stream 0 folio direct 1024 9 11264
+python -m kernels.ascend.train.stream 0 folio direct 32 41 11264
+```
+
 ### Continuous 32k training
 
 Across two runs with reversed length orders, Folio averaged **182,605 tokens/s at 32k** and **187,242 tokens/s at 8k**. The 32k throughput reached 97.5% of the 8k rate and improved by 32.2% over the previous direct path. Each 32k update uses a single causal sequence, all 32,767 next-token targets and one optimizer step. The four bands partition queries only. Queries in the last band can read surviving rows from the first.
@@ -153,7 +201,7 @@ Each group of 512 queries requires a different union of causal keys. Across the 
 | Revision | 32k tok/s | 1M tok/s | Retention | 1M peak GiB |
 |---|---:|---:|---:|---:|
 | 3d01a0e | 136,528 | 115,705 | 84.75% | 20.49 |
-| Current | 181,929 | 115,852 | 63.68% | 20.52 |
+| 05c2cec | 181,929 | 115,852 | 63.68% | 20.52 |
 
 The 32k rate rose 33.3%. The 1M change was +0.13%, with opposite signs on the two boards. Only the first tile reuses the initial layout. The four-band attention and the state scan with zero incoming history apply to single-tile updates. The 32 tiles at 1M share history, propagate gradients across boundaries and replay the prefix. At this new 32k rate, 80% retention would require 145,543 tokens/s at 1M, or 7.20 seconds per step compared with 9.05 measured.
 

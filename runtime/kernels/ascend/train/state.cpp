@@ -11,8 +11,8 @@ __aicore__ inline G gm(GM_ADDR p) {
 }
 // Compute 6 local and 7 strided doubling stages. The 64-row halo
 // retains the exact segment order, even when the whole row is one token.
-template <bool Back, bool Across, int Length = 8192, int Group = 64>
-__aicore__ inline void scan(G x, G w, G ok, G y, int h) {
+template <bool Back, bool Across, int Length = 8192, int Group = 64, bool Carry = false>
+__aicore__ inline void scan(G x, G w, G ok, G y, int h, G extra) {
     constexpr int T = Length, N = Group, R = 2 * N;
     TPipe pipe;
     TBuf<QuePosition::VECCALC> buf;
@@ -38,6 +38,8 @@ __aicore__ inline void scan(G x, G w, G ok, G y, int h) {
             DataCopy(b, x[rows * 8 + offset * D], {n, 12, (uint16_t)(s * 12), 0});
             PipeBarrier<PIPE_ALL>();
         } else {
+            if constexpr (Carry)
+                DataCopy(prev, extra[(start * h + head) * D], {n, 12, (uint16_t)(12 * s), 0});
             DataCopy(p, ok[start], n);
             if (h == 1)
                 DataCopy(g, w[start], n);
@@ -62,6 +64,27 @@ __aicore__ inline void scan(G x, G w, G ok, G y, int h) {
             } else
                 Muls(b, b, g.GetValue(head), n * D);
             PipeBarrier<PIPE_V>();
+            // Initial values are zero except at the first occurrence of a type.
+            // The reverse scan receives gradients from all later tiles at extra.
+            if constexpr (Carry) {
+                auto factor = Back ? u : u[R];
+                if (!Back) {
+                    if (h == 1) {
+                        Muls(factor, g, -1.f, n);
+                        PipeBarrier<PIPE_V>();
+                        Adds(factor, factor, 1.f, n);
+                    } else
+                        Duplicate(factor, 1.f - g.GetValue(head), n);
+                    PipeBarrier<PIPE_V>();
+                }
+                Brcb(pa, factor, n / 8, {1, 8});
+                PipeBarrier<PIPE_V>();
+                Mul(prev, prev, pa, 64, n, {1, 1, 0, 12, 12, 1});
+                Mul(prev[64], prev[64], pa, 32, n, {1, 1, 0, 12, 12, 1});
+                PipeBarrier<PIPE_V>();
+                Add(b, b, prev, n * D);
+                PipeBarrier<PIPE_V>();
+            }
             Brcb(a, u, n / 8, {1, 8});
             PipeBarrier<PIPE_V>();
         }
@@ -94,18 +117,19 @@ extern "C" __global__ __aicore__ void state_scan(GM_ADDR x, GM_ADDR w, GM_ADDR o
     using namespace state;
     auto X = gm(x), W = gm(w), M = gm(ok), Y = gm(out);
     if (flags == 0)
-        scan<false, false>(X, W, M, Y, heads);
+        scan<false, false>(X, W, M, Y, heads, X);
     if (flags == 1)
-        scan<false, true>(X, W, M, Y, heads);
+        scan<false, true>(X, W, M, Y, heads, X);
     if (flags == 2)
-        scan<true, false>(X, W, M, Y, heads);
+        scan<true, false>(X, W, M, Y, heads, X);
     if (flags == 3)
-        scan<true, true>(X, W, M, Y, heads);
+        scan<true, true>(X, W, M, Y, heads, X);
 }
 namespace state {
 // Finish the derivative of the exclusive state. Each tile owns all
 // time scales of its input, so dV needs no atomics.
-template <int H, int T = 8192> __aicore__ inline void finish(G dy, G x, G m, G weight, G dv, G dw) {
+template <int H, int T = 8192, bool Carry = false>
+__aicore__ inline void finish(G dy, G x, G m, G weight, G dv, G dw, G future, G direct) {
     constexpr int C = 64, K = C * D;
     TPipe pipe;
     TBuf<QuePosition::VECCALC> buf;
@@ -131,6 +155,12 @@ template <int H, int T = 8192> __aicore__ inline void finish(G dy, G x, G m, G w
             if (H == 1)
                 Brcb(w, rate, C / 8, {1, 8});
             PipeBarrier<PIPE_ALL>();
+            if constexpr (Carry) {
+                DataCopy(v, future[(i * H + h) * D], {C, 12, (H - 1) * 12, 0});
+                PipeBarrier<PIPE_ALL>();
+                Add(g, g, v, K);
+                PipeBarrier<PIPE_V>();
+            }
             Sub(a, z, a, K);
             if (H == 4)
                 Muls(v, g, rate.GetValue(h), K);
@@ -145,6 +175,25 @@ template <int H, int T = 8192> __aicore__ inline void finish(G dy, G x, G m, G w
             Add(a, a, a[64], 32, C, {1, 1, 1, 12, 12, 12});
             PipeBarrier<PIPE_V>();
             WholeReduceSum(dwbuf[h * C], a, 64, C, 1, 1, 12);
+            if constexpr (Carry) {
+                PipeBarrier<PIPE_ALL>();
+                DataCopy(a, direct[(i * H + h) * D], {C, 12, (H - 1) * 12, 0});
+                PipeBarrier<PIPE_ALL>();
+                if (H == 4)
+                    Muls(v, g, 1.f - rate.GetValue(h), K);
+                else {
+                    Muls(w, w, -1.f, C * 8);
+                    PipeBarrier<PIPE_V>();
+                    Adds(w, w, 1.f, C * 8);
+                    PipeBarrier<PIPE_V>();
+                    Mul(v, g, w, 64, C, {1, 1, 0, 12, 12, 1});
+                    Mul(v[64], g[64], w, 32, C, {1, 1, 0, 12, 12, 1});
+                }
+                PipeBarrier<PIPE_V>();
+                Add(a, a, v, K);
+                PipeBarrier<PIPE_ALL>();
+                DataCopy(dw[T * H + (i * H + h) * D], a, {C, 12, 0, (H - 1) * 12});
+            }
             PipeBarrier<PIPE_ALL>();
         }
         DataCopy(dv[i * D], u, K);
@@ -158,13 +207,13 @@ extern "C" __global__ __aicore__ void state_grad(GM_ADDR dy, GM_ADDR x, GM_ADDR 
                                                  uint32_t heads, uint32_t flags) {
     using namespace state;
     if (flags && heads == 1)
-        finish<1, 32768>(gm(dy), gm(x), gm(m), gm(w), gm(dv), gm(dw));
+        finish<1, 32768>(gm(dy), gm(x), gm(m), gm(w), gm(dv), gm(dw), gm(q), gm(s));
     else if (flags)
-        finish<4, 32768>(gm(dy), gm(x), gm(m), gm(w), gm(dv), gm(dw));
+        finish<4, 32768>(gm(dy), gm(x), gm(m), gm(w), gm(dv), gm(dw), gm(q), gm(s));
     else if (heads == 1)
-        finish<1>(gm(dy), gm(x), gm(m), gm(w), gm(dv), gm(dw));
+        finish<1>(gm(dy), gm(x), gm(m), gm(w), gm(dv), gm(dw), gm(q), gm(s));
     else
-        finish<4>(gm(dy), gm(x), gm(m), gm(w), gm(dv), gm(dw));
+        finish<4>(gm(dy), gm(x), gm(m), gm(w), gm(dv), gm(dw), gm(q), gm(s));
 }
 
 // The 32768-row affine scan factors as 32 x 32 x 32. Each launch
@@ -227,11 +276,34 @@ extern "C" __global__ __aicore__ void initial_scan(GM_ADDR x, GM_ADDR w, GM_ADDR
     using namespace state;
     auto X = gm(x), W = gm(w), M = gm(ok), Y = gm(out);
     if (flags == 0)
-        scan<false, false, 32768, 32>(X, W, M, Y, heads);
+        scan<false, false, 32768, 32>(X, W, M, Y, heads, X);
     else if (flags == 3)
-        scan<true, false, 32768, 32>(X, W, M, Y, heads);
+        scan<true, false, 32768, 32>(X, W, M, Y, heads, X);
     else if (flags < 3)
         compose<false, true>(X, Y, heads, flags);
     else
         compose<true, true>(X, Y, heads, flags - 3);
+}
+
+// For each token type m_i is the incoming state and y_i the new state.
+// z_i = same_i * (dm_i + (1-w_i) * (dy_i + z_{i+1})).
+extern "C" __global__ __aicore__ void carry_scan(GM_ADDR x, GM_ADDR w, GM_ADDR ok, GM_ADDR out,
+                                                 GM_ADDR extra, GM_ADDR p, GM_ADDR q, GM_ADDR s,
+                                                 uint32_t heads, uint32_t flags) {
+    using namespace state;
+    if (flags)
+        scan<true, false, 32768, 32, true>(gm(x), gm(w), gm(ok), gm(out), heads, gm(extra));
+    else
+        scan<false, false, 32768, 32, true>(gm(x), gm(w), gm(ok), gm(out), heads, gm(extra));
+}
+
+// The first T*H elements of dw hold rate gradients, followed by d(initial).
+extern "C" __global__ __aicore__ void carry_grad(GM_ADDR dy, GM_ADDR x, GM_ADDR m, GM_ADDR w,
+                                                 GM_ADDR dv, GM_ADDR dw, GM_ADDR q, GM_ADDR s,
+                                                 uint32_t heads, uint32_t flags) {
+    using namespace state;
+    if (heads == 1)
+        finish<1, 32768, true>(gm(dy), gm(x), gm(m), gm(w), gm(dv), gm(dw), gm(q), gm(s));
+    else
+        finish<4, 32768, true>(gm(dy), gm(x), gm(m), gm(w), gm(dv), gm(dw), gm(q), gm(s));
 }

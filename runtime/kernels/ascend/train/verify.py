@@ -422,7 +422,41 @@ def check_direct(card):
     )
 
 
+def check_carry(card):
+    """Use independent cotangents for the local read and the next tile."""
+    from .state import Carried
+    from .stream_matrix import ROWS, Inclusive
+
+    setup(card)
+    torch.manual_seed(432)
+    n = ROWS
+    for heads in (1, 4):
+        for period in (1, 33, 1025, n):
+            same = (torch.arange(n) % period != 0).float().npu()[:, None, None]
+            shape = (1, 4, 1) if heads == 4 else (n, 1, 1)
+            rate = (torch.rand(shape) * 0.2 + 0.01).npu().requires_grad_()
+            v = torch.randn(n, 96).npu().requires_grad_()
+            init = (torch.randn(n, heads, 96).npu() * (1 - same)).requires_grad_()
+            a = 1 - rate
+            y = Inclusive.apply(a * same, rate * v[:, None] + a * init)
+            m = F.pad(y[:-1], (0, 0, 0, 0, 1, 0)) * same + init
+            grads = torch.randn_like(y), torch.randn_like(y)
+            inputs = v, rate, init
+            ref = torch.autograd.grad((m, y), inputs, grads)
+            out = Carried.apply(v, rate, same, init)
+            got = torch.autograd.grad(out, inputs, grads)
+            errors = [
+                float((x - z).norm() / x.norm().clamp_min(1e-9))
+                for x, z in zip((m, y, *ref), (*out, *got), strict=True)
+            ]
+            print(json.dumps({"h": heads, "period": period, "rel": errors}), flush=True)
+            assert max(errors) < 1e-4
+
+
 if __name__ == "__main__":
+    if sys.argv[2] == "carry":
+        check_carry(int(sys.argv[1]))
+        sys.exit(0)
     if sys.argv[2] == "direct":
         check_direct(int(sys.argv[1]))
         check_ledger_heads()

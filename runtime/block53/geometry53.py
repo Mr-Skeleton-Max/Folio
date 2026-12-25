@@ -174,6 +174,10 @@ def scan(tape, first, hist):
         )
 
     def prior(rate, previous):
+        if matrix == "direct":
+            from kernels.ascend.train.state import Carried
+
+            return Carried.apply(v, rate, ok.float(), previous)
         a = 1 - rate
         b = rate * v[:, None] + a * previous
         y = (

@@ -20,13 +20,16 @@ class _Order(torch.autograd.Function):
         return grad.index_select(0, ctx.saved_tensors[0]), None, None
 
 
-def _scan(x, w, same, heads, reverse):
+def _scan(x, w, same, heads, reverse, extra=None):
     if len(x) == 32768:
         packed = x.new_empty((32768, heads, 104))
         middle = torch.empty_like(packed)
         out = x.new_empty((32768, heads, 96))
         flags = 3 if reverse else 0
-        launch("initial_scan", (x, w, same, packed), heads, flags)
+        if extra is None:
+            launch("initial_scan", (x, w, same, packed), heads, flags)
+        else:
+            launch("carry_scan", (x, w, same, packed, extra), heads, int(reverse))
         launch("initial_scan", (packed, w, same, middle), heads, flags + 1)
         launch("initial_scan", (middle, w, same, out), heads, flags + 2)
         return out
@@ -36,6 +39,42 @@ def _scan(x, w, same, heads, reverse):
     launch("state_scan", (x, w, same, packed), heads, flags)
     launch("state_scan", (packed, w, same, out), heads, flags + 1)
     return out
+
+
+class Carried(torch.autograd.Function):
+    """Exclusive state for the write gate, inclusive state for future tiles."""
+
+    @staticmethod
+    def forward(ctx, v, rate, same, initial):
+        n, heads, width = initial.shape
+        if (
+            n != 32768
+            or width != 96
+            or heads not in (1, 4)
+            or v.shape != (n, width)
+            or same.shape != (n, 1, 1)
+            or rate.shape != ((1, 4, 1) if heads == 4 else (n, 1, 1))
+            or any(a.dtype != torch.float32 for a in (v, rate, same, initial))
+        ):
+            raise ValueError("invalid state carry")
+        w = F.pad(rate.flatten(), (0, 4)) if heads == 4 else rate
+        y = _scan(v, w, same, heads, False, initial.contiguous())
+        m = F.pad(y[:-1], (0, 0, 0, 0, 1, 0)) * same + initial
+        ctx.save_for_backward(v, w, same, m)
+        return m, y
+
+    @staticmethod
+    def backward(ctx, direct, future):
+        v, w, same, m = ctx.saved_tensors
+        n, heads, width = m.shape
+        direct, future = direct.contiguous(), future.contiguous()
+        z = _scan(direct, w, same, heads, True, future)
+        dv = torch.empty_like(v)
+        out = v.new_empty(n * heads * (1 + width))
+        launch("carry_grad", (z, v, m, w, dv, out, future, direct), heads)
+        dw = out[: n * heads].view(n // 64, heads, 64)
+        drate = dw.sum((0, 2)).view(1, 4, 1) if heads == 4 else dw.view(n, 1, 1)
+        return dv, drate, None, out[n * heads :].view_as(m)
 
 
 class _Previous(torch.autograd.Function):

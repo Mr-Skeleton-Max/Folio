@@ -16,13 +16,14 @@ class Saved(torch.autograd.Function):
     @staticmethod
     def backward(ctx, dy):
         q, k, v, mask, out, mx, den = ctx.saved_tensors
+        layout = "BNSD" if q.ndim == 4 else "BSH"
         dq, dk, dv, _ = torch_npu.npu_fusion_attention_grad(
             q,
             k,
             v,
             dy.contiguous(),
             4,
-            "BSH",
+            layout,
             atten_mask=mask,
             softmax_max=mx,
             softmax_sum=den,
