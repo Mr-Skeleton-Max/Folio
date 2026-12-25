@@ -1,0 +1,257 @@
+#include "kernel_operator.h"
+using namespace AscendC;
+// Candidate-major similarities stay in four planes of 64 entries.
+// Per tile save three mixture planes, location, probability and sigmoid.
+// The page choice is discrete. The log-normalizer sees all valid slots.
+namespace routing {
+constexpr int B = 16, N = B * 64;
+using GM = GlobalTensor<float>;
+using Vec = LocalTensor<float>;
+__aicore__ inline GM tensor(GM_ADDR p) {
+    GM g;
+    g.SetGlobalBuffer((__gm__ float *)p);
+    return g;
+}
+__aicore__ inline void best4(Vec ids, Vec score, Vec out) {
+    int picks[4] = {-1, -1, -1, -1};
+    float best[4] = {-1.e4f, -1.e4f, -1.e4f, -1.e4f};
+    int page[4] = {-1, -1, -1, -1};
+    for (int i = 0; i < 64; i++) {
+        int at = (int)ids.GetValue(i);
+        if (at < 0)
+            continue;
+        float val = score.GetValue(i);
+        if (val <= best[3])
+            continue;
+        int pg = (at + 1) >> 2, old = 3;
+        for (int z = 0; z < 4; z++)
+            if (page[z] == pg)
+                old = z;
+        if (val <= best[old])
+            continue;
+        while (old > 0 && val > best[old - 1]) {
+            best[old] = best[old - 1];
+            page[old] = page[old - 1];
+            picks[old] = picks[old - 1];
+            --old;
+        }
+        best[old] = val;
+        page[old] = pg;
+        picks[old] = i;
+    }
+    for (int k = 0; k < 4; k++) {
+        out.SetValue(k, picks[k] < 0 ? -1.f : ids.GetValue(picks[k]));
+        out.SetValue(8 + k, (float)picks[k]);
+    }
+}
+__aicore__ inline void dot3(Vec dst, Vec x, Vec tmp, float a, float b, float c) {
+    Muls(dst, x, a, N);
+    Muls(tmp, x[N], b, N);
+    Muls(tmp[N], x[2 * N], c, N);
+    PipeBarrier<PIPE_V>();
+    Add(dst, dst, tmp, N);
+    PipeBarrier<PIPE_V>();
+    Add(dst, dst, tmp[N], N);
+    PipeBarrier<PIPE_V>();
+}
+template <bool Back>
+__aicore__ inline void run(GM_ADDR dots, GM_ADDR prior, GM_ADDR params, GM_ADDR ids, GM_ADDR result,
+                           GM_ADDR tape, GM_ADDR dg, GM_ADDR dp, uint32_t t) {
+    auto X = tensor(dots), P = tensor(prior), W = tensor(params), I = tensor(ids),
+         O = tensor(result), S = tensor(tape), G = tensor(dg), D = tensor(dp);
+    TPipe pipe;
+    TBuf<QuePosition::VECCALC> buf;
+    pipe.InitBuffer(buf, 36000 * 4);
+    auto x = buf.Get<float>(), mix = x[4 * N], loc = mix[3 * N], prob = loc[N], sig = prob[N],
+         id = sig[N];
+    auto a = id[N], b = a[N], c = b[N], u = c[N], e = u[N], f = e[N], tmp = f[N], dx = tmp[2 * N],
+         dgate = dx[4 * N];
+    auto wide = dgate[3 * N], out = wide[24 * B], pr = out[16 * B], w = pr[3 * B], small = w[16],
+         r = small[B * 16], dy = r[4 * B];
+    DataCopy(w, W, 16);
+    PipeBarrier<PIPE_ALL>();
+    float weight[9];
+    for (int i = 0; i < 9; i++)
+        weight[i] = w.GetValue(i);
+    float thr = w.GetValue(9);
+    for (int j = GetBlockIdx(); j < int(t / B); j += GetBlockNum()) {
+        for (int i = 0; i < 4; i++)
+            DataCopy(x[i * N], X[j * N * 4 + i * 64], {B, 8, 24, 0});
+        DataCopy(id, I[j * N], N);
+        if (!Back)
+            DataCopy(pr, P[j * 3 * B], 3 * B);
+        else {
+            DataCopy(mix, S[j * 6 * N], 6 * N);
+            DataCopy(out, O[j * B * 16], B * 16);
+            DataCopy(dy, G[j * B * 4], B * 4);
+        }
+        PipeBarrier<PIPE_ALL>();
+        Muls(x[N], x[N], 4.f, 2 * N);
+        PipeBarrier<PIPE_V>();
+        if (!Back) {
+            Brcb(wide, pr, 3 * B / 8, {1, 8});
+            Duplicate(out, 0.f, B * 16);
+            for (int i = 0; i < 3; i++) {
+                dot3(mix[i * N], x, tmp, weight[i * 3], weight[i * 3 + 1], weight[i * 3 + 2]);
+                Add(mix[i * N], mix[i * N], wide[i * 8], 64, B, {1, 1, 0, 8, 8, 3});
+            }
+            PipeBarrier<PIPE_V>();
+            Max(a, mix, mix[N], N);
+            PipeBarrier<PIPE_V>();
+            Max(a, a, mix[2 * N], N);
+            PipeBarrier<PIPE_V>();
+            for (int i = 0; i < 3; i++)
+                Sub(mix[i * N], mix[i * N], a, N);
+            PipeBarrier<PIPE_V>();
+            Exp(mix, mix, 3 * N);
+            PipeBarrier<PIPE_V>();
+            Add(a, mix, mix[N], N);
+            PipeBarrier<PIPE_V>();
+            Add(a, a, mix[2 * N], N);
+            PipeBarrier<PIPE_V>();
+            for (int i = 0; i < 3; i++)
+                Div(mix[i * N], mix[i * N], a, N);
+            PipeBarrier<PIPE_V>();
+            Mul(a, mix, x, 3 * N);
+            PipeBarrier<PIPE_V>();
+            Add(loc, a, b, N);
+            PipeBarrier<PIPE_V>();
+            Add(loc, loc, c, N);
+            Adds(b, x[3 * N], -thr, N);
+            PipeBarrier<PIPE_V>();
+            Muls(f, loc, 4.f, N);
+            Muls(a, b, 18.f, N);
+            PipeBarrier<PIPE_V>();
+            Add(f, f, x[3 * N], N);
+            Abs(b, a, N);
+            Maxs(c, a, 0.f, N);
+            PipeBarrier<PIPE_V>();
+            Muls(b, b, -1.f, N);
+            Muls(sig, a, -1.f, N);
+            PipeBarrier<PIPE_V>();
+            Exp(b, b, N);
+            Exp(sig, sig, N);
+            PipeBarrier<PIPE_V>();
+            Adds(b, b, 1.f, N);
+            Adds(sig, sig, 1.f, N);
+            Duplicate(tmp, 1.f, N);
+            PipeBarrier<PIPE_V>();
+            Ln(b, b, N);
+            Div(sig, tmp, sig, N);
+            Muls(u, loc, 48.f, N);
+            PipeBarrier<PIPE_V>();
+            Add(b, b, c, N);
+            Mins(e, id, 0.f, N);
+            PipeBarrier<PIPE_V>();
+            Add(u, u, b, N);
+            Adds(a, e, 1.f, N);
+            Muls(e, e, 1.e4f, N);
+            PipeBarrier<PIPE_V>();
+            Mul(u, u, a, N);
+            PipeBarrier<PIPE_V>();
+            Add(u, u, e, N);
+            PipeBarrier<PIPE_V>();
+            WholeReduceMax(r, u, 64, B, 1, 1, 8, ReduceOrder::ORDER_ONLY_VALUE);
+            PipeBarrier<PIPE_V>();
+            Brcb(wide, r, B / 8, {1, 8});
+            PipeBarrier<PIPE_V>();
+            Sub(u, u, wide, 64, B, {1, 1, 0, 8, 8, 1});
+            PipeBarrier<PIPE_V>();
+            Exp(prob, u, N);
+            PipeBarrier<PIPE_V>();
+            WholeReduceSum(r, prob, 64, B, 1, 1, 8);
+            PipeBarrier<PIPE_V>();
+            Brcb(wide, r, B / 8, {1, 8});
+            PipeBarrier<PIPE_V>();
+            Div(prob, prob, wide, 64, B, {1, 1, 0, 8, 8, 1});
+            Ln(r, r, B);
+            PipeBarrier<PIPE_V>();
+            Brcb(wide, r, B / 8, {1, 8});
+            Adds(e, loc, -1.f, N);
+            PipeBarrier<PIPE_V>();
+            Sub(u, u, wide, 64, B, {1, 1, 0, 8, 8, 1});
+            Muls(e, e, 24.f, N);
+            PipeBarrier<PIPE_V>();
+            Add(u, u, e, N);
+            PipeBarrier<PIPE_ALL>();
+            DataCopy(S[j * 6 * N], mix, 6 * N);
+            for (int i = 0; i < B; i++) {
+                best4(id[i * 64], f[i * 64], out[i * 16]);
+                for (int k = 0; k < 4; k++) {
+                    int ix = (int)out.GetValue(i * 16 + 8 + k);
+                    out.SetValue(i * 16 + 4 + k, u.GetValue(i * 64 + (ix < 0 ? 0 : ix)));
+                }
+            }
+            PipeBarrier<PIPE_ALL>();
+            DataCopy(O[j * B * 16], out, B * 16);
+        } else {
+            Duplicate(a, 0.f, N);
+            PipeBarrier<PIPE_ALL>();
+            for (int i = 0; i < B; i++) {
+                float total = 0.f;
+                for (int k = 0; k < 4; k++) {
+                    int ix = (int)out.GetValue(i * 16 + 8 + k);
+                    if (ix < 0)
+                        continue;
+                    float grad = dy.GetValue(i * 4 + k);
+                    total += grad;
+                    if (ix < 64)
+                        a.SetValue(i * 64 + ix, grad);
+                }
+                r.SetValue(i, total);
+            }
+            PipeBarrier<PIPE_ALL>();
+            Brcb(wide, r, B / 8, {1, 8});
+            Mins(c, id, 0.f, N);
+            PipeBarrier<PIPE_V>();
+            Mul(b, prob, wide, 64, B, {1, 1, 0, 8, 8, 1});
+            Adds(c, c, 1.f, N);
+            PipeBarrier<PIPE_V>();
+            Sub(b, a, b, N);
+            PipeBarrier<PIPE_V>();
+            Mul(b, b, c, N);
+            Muls(a, a, 24.f, N);
+            PipeBarrier<PIPE_V>();
+            Muls(c, b, 48.f, N);
+            Mul(dx[3 * N], b, sig, N);
+            PipeBarrier<PIPE_V>();
+            Add(c, c, a, N);
+            Muls(dx[3 * N], dx[3 * N], 18.f, N);
+            PipeBarrier<PIPE_V>();
+            for (int i = 0; i < 3; i++) {
+                Sub(dgate[i * N], x[i * N], loc, N);
+                Mul(dx[i * N], mix[i * N], c, N);
+            }
+            PipeBarrier<PIPE_V>();
+            Mul(dgate, dgate, dx, 3 * N);
+            PipeBarrier<PIPE_V>();
+            WholeReduceSum(small[12 * B], dx[3 * N], 64, B, 1, 1, 8);
+            for (int i = 0; i < 3; i++) {
+                dot3(a, dgate, tmp, weight[i], weight[i + 3], weight[i + 6]);
+                Add(dx[i * N], dx[i * N], a, N);
+                WholeReduceSum(small[i * B], dgate[i * N], 64, B, 1, 1, 8);
+                for (int k = 0; k < 3; k++) {
+                    Mul(b, dgate[i * N], x[k * N], N);
+                    PipeBarrier<PIPE_V>();
+                    WholeReduceSum(small[(3 + 3 * i + k) * B], b, 64, B, 1, 1, 8);
+                    PipeBarrier<PIPE_V>();
+                }
+            }
+            Muls(dx[N], dx[N], 4.f, 2 * N);
+            PipeBarrier<PIPE_ALL>();
+            for (int i = 0; i < 4; i++)
+                DataCopy(P[j * N * 4 + i * 64], dx[i * N], {B, 8, 0, 24});
+            DataCopy(D[j * 13 * B], small, 13 * B);
+        }
+        PipeBarrier<PIPE_ALL>();
+    }
+}
+} // namespace routing
+extern "C" __global__ __aicore__ void rank64(GM_ADDR dots, GM_ADDR prior, GM_ADDR params,
+                                             GM_ADDR ids, GM_ADDR result, GM_ADDR tape, GM_ADDR dg,
+                                             GM_ADDR dp, uint32_t t, uint32_t back) {
+    if (back)
+        routing::run<true>(dots, prior, params, ids, result, tape, dg, dp, t);
+    else
+        routing::run<false>(dots, prior, params, ids, result, tape, dg, dp, t);
+}

@@ -19,7 +19,9 @@ from .bench import model, objective, optimizer, setup
 def measure(card, mode):
     setup(card)
     net = model(False)
-    loss = objective(net, False, mode == "fast")
+    if mode not in ("base", "fast", "deep"):
+        raise ValueError("unknown training mode")
+    loss = objective(net, False, mode != "base", deep=mode == "deep")
     opt = optimizer(net)
     x = torch.from_numpy(
         np.fromfile("block60/data/train00.bin", dtype="<u2", count=8192 * 12).astype(
@@ -36,11 +38,36 @@ def measure(card, mode):
             a.record()
             z = orig(*args, **kwargs)
             b.record()
-            events.append((name, a, b))
+            events.append((name(*args) if callable(name) else name, a, b))
             return z
 
         setattr(obj, fn, staticmethod(tagged) if static else tagged)
 
+    if mode == "deep":
+        from . import address, deep, native, projections, reader
+
+        wrap(deep, "prepare", "layout")
+        wrap(deep, "state", "state")
+        wrap(deep, "inputs", "features+state")
+        wrap(
+            deep,
+            "block",
+            lambda layer, x, kind, *_: "ledger" if kind == deep.GLOBAL else "window",
+        )
+        wrap(deep, "locate", "route")
+        wrap(deep, "project", "reader_projection")
+        wrap(deep, "read", lambda *args: "read_lower" if args[-1] else "read_upper")
+        wrap(reader, "lower_forward", "read_lower.inner")
+        for cls in (
+            address.Encode,
+            address.Rank,
+            reader.Read,
+            native._Normalize,
+            projections._Packed,
+        ):
+            for fn in ["forward", "backward"]:
+                wrap(cls, fn, cls.__name__ + "." + fn, True)
+        wrap(address.LowerRank, "forward", "LowerRank.forward", True)
     wrap(share53, "prepare", "layout")
     wrap(engine53, "contiguous_read", "read")
     wrap(net.train_head, "forward", "vocab", True)
@@ -69,7 +96,10 @@ def measure(card, mode):
         opt.zero_grad(set_to_none=False)
         z = loss(row)
         z.backward()
-        torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
+        if mode == "base":
+            torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
+        else:
+            opt.clip_grad_norm_fused_(1.0)
         opt.step()
         torch.npu.synchronize()
         d = defaultdict(float)

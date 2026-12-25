@@ -157,6 +157,7 @@ def block(tape, m, raw, bridge=None, skip=None):
 
 
 def segment(tape, net, s, reverse, last_only):
+    tape.fused_replay = getattr(net, "fused_replay", False)
     begin(tape, s, reverse)
     raw = tape.raw[s : s + tape.n].to(tape.tau.device, non_blocking=True)[None]
     tape.block = 0
@@ -172,7 +173,12 @@ def segment(tape, net, s, reverse, last_only):
     ).bfloat16()
     if last_only and s + tape.n < tape.length:
         return h[0, 0, 0].float() * 0, 0
-    loss = TokenLoss.apply(h[0, : len(target)], w, target, 512)
+    if tape.fused_replay:
+        from kernels.ascend.train.ce import Fused
+
+        loss = Fused.apply(h[0, : len(target)], w, target, 2048)
+    else:
+        loss = TokenLoss.apply(h[0, : len(target)], w, target, 512)
     return loss, len(target) / (tape.n - 1 if last_only else tape.length - 1)
 
 

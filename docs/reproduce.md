@@ -59,6 +59,8 @@ Use 8 in place of 1024 for a short smoke run. Speed mode feeds identical real to
 
 ## Matched training throughput
 
+The commands below reproduce the paper configuration. For the opt-in training kernels, including the paired full-attention control, see the [Ascend training guide](ascend-training.md).
+
 Run jobs sequentially on the same idle device. For each length the first update warms up the implementation. The remaining three contribute to throughput. The examples run the two endpoints.
 
 ```bash

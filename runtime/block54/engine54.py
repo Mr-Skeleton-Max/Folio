@@ -106,6 +106,9 @@ def train(net, x, c, policy, tail_only=False):
     b = Stage(look, minimum, flush, 0)
     tape.bus = b
     b.key = (min(len(x) // c, width), c, policy, bool(first))
+    if getattr(net, "fused_replay", False):
+        # The fused projection saves a different sequence of tensors.
+        b.key += ("fused_replay",)
     loss = 0.0
     inputs = []
     for s in range(first, len(x), c):

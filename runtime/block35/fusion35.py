@@ -108,10 +108,10 @@ class Filter(torch.autograd.Function):
         return dx, parts.sum(0)
 
 
-def fused_align(self, h, hist, mem, trail=None):
+def fused_align(self, h, hist, mem, trail=None, *, normalize=F.normalize):
     assert trail is None
     x = norm(h, self.unit)
-    query = mem + 0.12 * F.normalize(linear(x, self.second).float(), dim=-1)
+    query = mem + 0.12 * normalize(linear(x, self.second).float(), dim=-1)
     stats = torch.stack(
         [(hist * mem).sum(-1), mem.square().sum(-1), hist.square().sum(-1)], -1
     )
@@ -120,7 +120,7 @@ def fused_align(self, h, hist, mem, trail=None):
     values = torch.stack((hist, query), 2) * gates.exp()[..., None]
     taps = self.sign[:, None, :] * self.lag.exp()[..., None]
     pooled = Filter.apply(values.flatten(2), taps.flatten(1))
-    key, ask = F.normalize(pooled.view(*h.shape[:2], 2, 96), dim=-1, eps=1e-5).unbind(2)
+    key, ask = normalize(pooled.view(*h.shape[:2], 2, 96), dim=-1, eps=1e-5).unbind(2)
     return key, ask, None
 
 

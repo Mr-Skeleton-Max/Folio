@@ -1,0 +1,162 @@
+#include "kernel_operator.h"
+using namespace AscendC;
+namespace state {
+constexpr int T = 8192, D = 96, N = 64, R = 128;
+using U = LocalTensor<float>;
+using G = GlobalTensor<float>;
+__aicore__ inline G gm(GM_ADDR p) {
+    G t;
+    t.SetGlobalBuffer((__gm__ float *)p);
+    return t;
+}
+// Compute 6 local and 7 strided doubling stages. The 64-row halo
+// retains the exact segment order, even when the whole row is one token.
+template <bool Back, bool Across> __aicore__ inline void scan(G x, G w, G ok, G y, int h) {
+    TPipe pipe;
+    TBuf<QuePosition::VECCALC> buf;
+    pipe.InitBuffer(buf, 31000 * 4);
+    auto b = buf.Get<float>(), prev = b[R * D], a = prev[R * D], pa = a[R * 8], g = pa[R * 8],
+         p = g[R], u = p[R];
+    int rows = T * h;
+    int stride = Across ? N * h : h;
+    int count = Across ? N * h : rows / N;
+    uint16_t s = stride - 1;
+    if (!Across && h == 4) {
+        DataCopy(g, w, 8);
+        PipeBarrier<PIPE_ALL>();
+    }
+    for (int j = GetBlockIdx(); j < count; j += GetBlockNum()) {
+        int head = j % h;
+        int pos = j / h * N;
+        int offset = Across ? j : pos * h + head;
+        int start = Across ? 0 : (Back ? pos : (pos > 0 ? pos - N : 0));
+        uint16_t n = Across || (Back ? pos < T - N : pos > 0) ? R : N;
+        if (Across) {
+            DataCopy(a, x[offset * 8], {n, 1, s, 0});
+            DataCopy(b, x[rows * 8 + offset * D], {n, 12, (uint16_t)(s * 12), 0});
+            PipeBarrier<PIPE_ALL>();
+        } else {
+            DataCopy(p, ok[start], n);
+            if (h == 1)
+                DataCopy(g, w[start], n);
+            if (Back)
+                DataCopy(b, x[(start * h + head) * D], {n, 12, (uint16_t)(12 * s), 0});
+            else
+                DataCopy(b, x[start * D], n * D);
+            PipeBarrier<PIPE_ALL>();
+            if (h == 1) {
+                Muls(u, g, -1.f, n);
+                PipeBarrier<PIPE_V>();
+                Adds(u, u, 1.f, n);
+                PipeBarrier<PIPE_V>();
+                Mul(u, u, p, n);
+            } else
+                Muls(u, p, 1.f - g.GetValue(head), n);
+            if (Back || h == 1) {
+                Brcb(pa, Back ? p : g, n / 8, {1, 8});
+                PipeBarrier<PIPE_V>();
+                Mul(b, b, pa, 64, n, {1, 1, 0, 12, 12, 1});
+                Mul(b[64], b[64], pa, 32, n, {1, 1, 0, 12, 12, 1});
+            } else
+                Muls(b, b, g.GetValue(head), n * D);
+            PipeBarrier<PIPE_V>();
+            Brcb(a, u, n / 8, {1, 8});
+            PipeBarrier<PIPE_V>();
+        }
+        for (int gap = 1; gap < (Across ? R : N); gap *= 2) {
+            int k = n - gap, from = Back ? gap : 0, to = Back ? 0 : gap;
+            Adds(prev, b[from * D], 0.f, k * D);
+            Adds(pa, a[from * 8], 0.f, k * 8);
+            PipeBarrier<PIPE_V>();
+            MulAddDst(b[to * D], prev, a[to * 8], 64, k, {1, 1, 0, 12, 12, 1});
+            MulAddDst(b[to * D + 64], prev[64], a[to * 8], 32, k, {1, 1, 0, 12, 12, 1});
+            PipeBarrier<PIPE_V>();
+            Mul(a[to * 8], a[to * 8], pa, k * 8);
+            PipeBarrier<PIPE_V>();
+        }
+        PipeBarrier<PIPE_ALL>();
+        if (Across)
+            DataCopy(y[offset * D], b, {R, 12, 0, (uint16_t)(s * 12)});
+        else {
+            int skip = Back ? 0 : n - N;
+            DataCopy(y[offset * 8], a[skip * 8], {N, 1, 0, s});
+            DataCopy(y[rows * 8 + offset * D], b[skip * D], {N, 12, 0, (uint16_t)(s * 12)});
+        }
+        PipeBarrier<PIPE_ALL>();
+    }
+}
+} // namespace state
+extern "C" __global__ __aicore__ void state_scan(GM_ADDR x, GM_ADDR w, GM_ADDR ok, GM_ADDR out,
+                                                 GM_ADDR p, GM_ADDR q, GM_ADDR r, GM_ADDR s,
+                                                 uint32_t heads, uint32_t flags) {
+    using namespace state;
+    auto X = gm(x), W = gm(w), M = gm(ok), Y = gm(out);
+    if (flags == 0)
+        scan<false, false>(X, W, M, Y, heads);
+    if (flags == 1)
+        scan<false, true>(X, W, M, Y, heads);
+    if (flags == 2)
+        scan<true, false>(X, W, M, Y, heads);
+    if (flags == 3)
+        scan<true, true>(X, W, M, Y, heads);
+}
+namespace state {
+// Finish the derivative of the exclusive state. Each tile owns all
+// time scales of its input, so dV needs no atomics.
+template <int H> __aicore__ inline void finish(G dy, G x, G m, G weight, G dv, G dw) {
+    constexpr int C = 64, K = C * D;
+    TPipe pipe;
+    TBuf<QuePosition::VECCALC> buf;
+    pipe.InitBuffer(buf, 36000 * 4);
+    auto z = buf.Get<float>(), g = z[K], a = g[K], v = a[K], u = v[K], rate = u[K], w = rate[C],
+         dwbuf = w[C * 8];
+    if (H == 4) {
+        DataCopy(rate, weight, 8);
+        PipeBarrier<PIPE_ALL>();
+    }
+    for (int i = GetBlockIdx() * C; i < T; i += C * GetBlockNum()) {
+        DataCopy(z, x[i * D], K);
+        if (H == 1)
+            DataCopy(rate, weight[i], C);
+        Duplicate(u, 0.f, K);
+        PipeBarrier<PIPE_ALL>();
+        for (int h = 0; h < H; h++) {
+            uint16_t n = (i + C < T) ? C : C - 1;
+            DataCopy(g, dy[((i + 1) * H + h) * D], {n, 12, (H - 1) * 12, 0});
+            DataCopy(a, m[(i * H + h) * D], {C, 12, (H - 1) * 12, 0});
+            if (n < C)
+                Duplicate(g[(C - 1) * D], 0.f, D);
+            if (H == 1)
+                Brcb(w, rate, C / 8, {1, 8});
+            PipeBarrier<PIPE_ALL>();
+            Sub(a, z, a, K);
+            if (H == 4)
+                Muls(v, g, rate.GetValue(h), K);
+            else {
+                Mul(v, g, w, 64, C, {1, 1, 0, 12, 12, 1});
+                Mul(v[64], g[64], w, 32, C, {1, 1, 0, 12, 12, 1});
+            }
+            PipeBarrier<PIPE_V>();
+            Mul(a, a, g, K);
+            Add(u, u, v, K);
+            PipeBarrier<PIPE_V>();
+            Add(a, a, a[64], 32, C, {1, 1, 1, 12, 12, 12});
+            PipeBarrier<PIPE_V>();
+            WholeReduceSum(dwbuf[h * C], a, 64, C, 1, 1, 12);
+            PipeBarrier<PIPE_ALL>();
+        }
+        DataCopy(dv[i * D], u, K);
+        DataCopy(dw[i * H], dwbuf, C * H);
+        PipeBarrier<PIPE_ALL>();
+    }
+}
+} // namespace state
+extern "C" __global__ __aicore__ void state_grad(GM_ADDR dy, GM_ADDR x, GM_ADDR m, GM_ADDR w,
+                                                 GM_ADDR dv, GM_ADDR dw, GM_ADDR q, GM_ADDR s,
+                                                 uint32_t heads, uint32_t flags) {
+    using namespace state;
+    if (heads == 1)
+        finish<1>(gm(dy), gm(x), gm(m), gm(w), gm(dv), gm(dw));
+    else
+        finish<4>(gm(dy), gm(x), gm(m), gm(w), gm(dv), gm(dw));
+}

@@ -74,10 +74,15 @@ def evaluate(net, rows, step, split, sparse):
     net.explore = old
 
 
-def run(card, arm, folder, action):
+def run(card, arm, folder, action, until=None):
     sparse = arm == "u4"
     assert arm in ("u4", "full12")
     pilot = action == "pilot"
+    if until is not None:
+        # Pause at an ordinary resume point without rescaling the LR schedule.
+        until = int(until)
+        if pilot or not 0 < until <= total or until % 1024:
+            raise ValueError("use a multiple of 1024 up to 40960 with fresh or resume")
     setup(int(card))
     torch.manual_seed(seed)
     meta_raw = (data / "manifest.json").read_bytes()
@@ -97,11 +102,12 @@ def run(card, arm, folder, action):
     if sparse:
         accelerate(net.activate())
     net.explore = 0
-    optimized = os.environ.get("FOLIO_FAST_TRAIN") == "1"
+    mode = os.environ.get("FOLIO_FAST_TRAIN", "0")
+    optimized = mode in ("1", "2")
     if optimized:
         from kernels.ascend.train.resident import objective
 
-        fast_loss = objective(net, full=not sparse)
+        fast_loss = objective(net, full=not sparse, deep=mode == "2")
     opt = optimizer(net)
     dev = packed("dev.bin", meta)
     assert dev.shape == (32, 8192)
@@ -115,7 +121,7 @@ def run(card, arm, folder, action):
         steps=total,
     )
     if optimized:
-        signature["fast_train"] = True
+        signature["fast_train"] = 2 if mode == "2" else True
     last = 0
     h = hashlib.sha256()
     if action == "resume":
@@ -132,6 +138,8 @@ def run(card, arm, folder, action):
             )
         assert h.hexdigest() == ck["digest"]
         del ck
+    if until is not None and until <= last:
+        raise ValueError("stop step must be after the checkpoint")
     log(start=last, card=card, pilot=pilot, **signature)
     q = torch.arange(8191)
     train_time = 0.0
@@ -235,6 +243,9 @@ def run(card, arm, folder, action):
                 path = dest / f"lm-{i}.pt"
                 atomic_save(state, path)
                 log(saved=path.name, sha=sha(path.read_bytes()))
+            if i == until and i < total:
+                log(paused=arm, step=i, digest=h.hexdigest())
+                return
     if not pilot:
         assert h.hexdigest() == (data / "verified.sha256").read_text().strip()
         evaluate(net, packed("test.bin", meta), total, "test", sparse)

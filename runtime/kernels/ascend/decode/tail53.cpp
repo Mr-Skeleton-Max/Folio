@@ -1,5 +1,5 @@
 // Reuse the exact tensor descriptors, scratch allocation and ACLNN wrappers.
-#include "../../block47/ascend/stack47.cpp"
+#include "../stack/stack47.cpp"
 extern "C" int tail53(Ptr x,Ptr y,Ptr out,Ptr buf,void* ws,Ptr* pointers,int mode){
     try{
         std::array<Ptr,9> w;

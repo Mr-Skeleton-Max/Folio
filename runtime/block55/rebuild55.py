@@ -68,20 +68,28 @@ def layer(self, x, layout):
     )
 
     def projections(inp, *past):
-        q, k, v = (
-            linear(norm(inp, self.attn), self.qkv)
-            .view(b, t, 3, self.h, self.d)
-            .unbind(2)
-        )
-        qc, qp = Rotate.apply(norm(q, self.q), cs).chunk(2, -1)
+        if getattr(tape, "fused_replay", False):
+            from kernels.ascend.train.projections import READER, project
+            from kernels.ascend.train.stream_ops import Gather
+
+            q, k, v = project(self, inp, READER, None, cs)
+            collect = Gather.apply
+        else:
+            q, k, v = (
+                linear(norm(inp, self.attn), self.qkv)
+                .view(b, t, 3, self.h, self.d)
+                .unbind(2)
+            )
+            q = Rotate.apply(norm(q, self.q), cs)
+            k = Rotate.apply(norm(k, self.k), cs)
+            collect = gather
+        qc, qp = q.chunk(2, -1)
         if scale is not None:
             qc = qc * scale
         qq = torch.cat((qc, qp * left), -1).view(-1, 512, 256)
-        now = torch.cat(
-            (Rotate.apply(norm(k, self.k), cs), v.contiguous()), -1
-        ).reshape(t, 512)
+        now = torch.cat((k, v.contiguous()), -1).reshape(t, 512)
         kv = torch.cat((past[0], now), 0) if past else now
-        kk, vv = gather(kv, flat, width, right)
+        kk, vv = collect(kv, flat, width, right)
         return now, qq, kk, vv
 
     old = (

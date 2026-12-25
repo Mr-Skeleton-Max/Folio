@@ -53,7 +53,13 @@ def defer(tape, m, keys, history, ask, candidates):
     loc, s1, s2, sim = Match.apply(table, local).unbind(2)
     sims = torch.stack((loc, 4 * s1, 4 * s2), -1)
     prior = F.linear(a, m.query_gate, m.mix_bias)
-    mix = (prior[:, :, None] + F.linear(sims, m.sim_gate)).softmax(-1)
+    if getattr(tape, "fused_replay", False):
+        from kernels.ascend.train.gate import Gate
+
+        bias = Gate.apply(sims, m.sim_gate)
+    else:
+        bias = F.linear(sims, m.sim_gate)
+    mix = (prior[:, :, None] + bias).softmax(-1)
     loc = (mix * sims).sum(-1)
     token = (tape.block, tape.s)
     if replay and token in tape.slots:
@@ -95,10 +101,16 @@ def finish_block(tape, m, h, raw, keys, history, ask):
     for i in range(2, 5):
         h = m.net.layers[i](h, History(tape, i))
     layer = m.net.layers[-1]
-    a, k, v = linear(norm(h, layer.attn), layer.qkv).view(1, n, 3, 4, 64).unbind(2)
-    cs = tape.common["cs"]
-    a = Rotate.apply(norm(a, layer.q), cs)
-    k = Rotate.apply(norm(k, layer.k), cs).flatten(2)
+    if getattr(tape, "fused_replay", False):
+        from kernels.ascend.train.projections import READER, project
+
+        a, k, v = project(layer, h, READER, None, tape.common["cs"])
+        k = k.flatten(2)
+    else:
+        a, k, v = linear(norm(h, layer.attn), layer.qkv).view(1, n, 3, 4, 64).unbind(2)
+        cs = tape.common["cs"]
+        a = Rotate.apply(norm(a, layer.q), cs)
+        k = Rotate.apply(norm(k, layer.k), cs).flatten(2)
     val = F.normalize(m.net.embed(raw)[..., :64].float(), dim=-1).bfloat16()
     v = torch.cat((val, v.flatten(2)[..., 64:]), -1)
     kv = torch.cat((k, v), -1)[0]

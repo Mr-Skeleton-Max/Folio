@@ -29,11 +29,11 @@ def kernels():
     return lib
 
 
-def local_keys(self, phrase):
+def local_keys(self, phrase, *, normalize=F.normalize):
     # For U4 the address vector and the last scoring vector are identical.
     weights = self.first.weight.reshape(1, 96, 8, 32) * self.support[:3, None, :, None]
     z = F.linear(phrase, weights.reshape(288, 256).to(phrase.dtype))
-    return F.normalize(z.float().unflatten(-1, (3, 96)), dim=-1).flatten(-2)
+    return normalize(z.float().unflatten(-1, (3, 96)), dim=-1).flatten(-2)
 
 
 @torch.no_grad()

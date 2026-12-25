@@ -59,6 +59,8 @@ python3 -m kernels.check_stream "$device" --direct
 
 ### Ascend 910B
 
+[Post-release training kernels and timings](docs/ascend-training.md) cover 8k pretraining, two-device data parallelism and host replay up to 1M. The table above retains the original paper measurements.
+
 With a matching PyTorch, torch_npu and CANN environment, run the original experiments from the repository root.
 
 ```bash

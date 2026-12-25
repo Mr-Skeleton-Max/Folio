@@ -13,7 +13,6 @@ import numpy as np
 import torch
 import torch_npu
 from residual51 import ResidualStack
-
 from stack import optimizer, setup
 
 from .resident import objective
@@ -33,12 +32,7 @@ def model(full):
     return engine53.accelerate(net.npu().train().activate())
 
 
-def run(card, arm, mode, steps, trace):
-    setup(card)
-    full = arm == "full"
-    net = model(full)
-    loss = objective(net, full, mode == "fast")
-    opt = optimizer(net)
+def training_rows(count):
     root = Path("block60/data")
     raw = (root / "train00.bin").read_bytes()
     if (
@@ -47,7 +41,19 @@ def run(card, arm, mode, steps, trace):
     ):
         raise ValueError("unexpected train00.bin")
     data = np.frombuffer(raw, dtype="<u2").reshape(-1, 8192)
-    rows = torch.from_numpy(data[: steps + 5].astype(np.int64))
+    if not 1 <= count <= len(data):
+        raise ValueError("invalid PG19 row count")
+    return torch.from_numpy(data[:count].astype(np.int64))
+
+
+def run(card, arm, mode, steps, trace, explore=0):
+    setup(card)
+    full = arm == "full"
+    net = model(full)
+    net.explore = explore
+    loss = objective(net, full, mode != "base", deep=mode == "deep")
+    opt = optimizer(net)
+    rows = training_rows(steps + 5)
 
     def step(i, events=None):
         def mark():
@@ -64,7 +70,7 @@ def run(card, arm, mode, steps, trace):
         mark()
         norm = (
             opt.clip_grad_norm_fused_(1.0)
-            if mode == "fast"
+            if mode != "base"
             else torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
         )
         opt.step()
@@ -93,6 +99,7 @@ def run(card, arm, mode, steps, trace):
                 "card": card,
                 "arm": arm,
                 "mode": mode,
+                "explore": explore,
                 "tps": 8192000 / np.mean(times),
                 "ms": np.mean(times),
                 "parts": np.mean(parts, axis=0).tolist(),
@@ -120,13 +127,28 @@ if __name__ == "__main__":
     card, arm, mode, n, *trace = sys.argv[1:]
     if not 1 <= int(n) <= 2043:
         raise ValueError("use 1 to 2043 measured steps")
-    if arm == "paired":
+    if arm == "explore":
+        phases = [(2, "fast"), (2, "deep"), (1, "deep"), (1, "fast")]
+        if mode == "reverse":
+            phases.reverse()
+        elif mode != "forward":
+            raise ValueError("use forward or reverse for exploration")
+        for probes, path in phases:
+            run(int(card), "folio", path, int(n), None, probes)
+    elif arm in ("paired", "crossover"):
         pairs = [
             ("folio", "base"),
             ("folio", "fast"),
             ("full", "fast"),
             ("full", "base"),
         ]
+        if arm == "crossover":
+            pairs = [
+                ("folio", "fast"),
+                ("folio", "deep"),
+                ("full", "deep"),
+                ("full", "fast"),
+            ]
         if mode == "reverse":
             pairs.reverse()
         elif mode != "forward":
@@ -134,5 +156,5 @@ if __name__ == "__main__":
         for a, m in pairs:
             run(int(card), a, m, int(n), None)
     else:
-        assert arm in ("full", "folio") and mode in ("base", "fast")
+        assert arm in ("full", "folio") and mode in ("base", "fast", "deep")
         run(int(card), arm, mode, int(n), trace[0] if trace else None)

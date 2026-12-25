@@ -58,21 +58,40 @@ def prepare(raw):
 
 def features(self, raw, layout, group, bridge=None, skip=None):
     x = self.net.embed(raw).bfloat16()
+    z, key, hist = inputs(self, raw, group, x, bridge, skip)
+    return self.net.layers[1](z, layout), key, hist
 
+
+def inputs(
+    self,
+    raw,
+    group,
+    x,
+    bridge,
+    skip,
+    *,
+    normalize=F.normalize,
+    window_fn=window,
+    state_fn=None,
+):
     def taps(z):
-        return window(
+        return window_fn(
             F.pad(linear(norm(z, self.unit), self.reduce), (0, 0, 7, 0)), 8
         ).flatten(2)
 
     local = taps(x)
-    key = self.local_keys(local)
+    options = {} if normalize is F.normalize else dict(normalize=normalize)
+    key = self.local_keys(local, **options)
     phrase = local if bridge is None else taps(bridge)
-    hist = F.normalize(
+    hist = normalize(
         linear(F.pad(phrase[:, :, :224], (0, 32)), self.write).float(), dim=-1
     )
     first = self.net.layers[0]
-    first.grouped = group
-    self.memory = first(raw, hist)
+    if state_fn is None:
+        first.grouped = group
+        self.memory = first(raw, hist)
+    else:
+        self.memory = state_fn(first, hist, group)
     z = (
         (x if bridge is None else bridge * 0.01)
         + linear(phrase, self.mix) * 0.04
@@ -80,7 +99,7 @@ def features(self, raw, layout, group, bridge=None, skip=None):
     )
     if skip is not None:
         z = z + skip
-    return self.net.layers[1](z, layout), key, hist
+    return z, key, hist
 
 
 def apply_layer(self, x, layout):

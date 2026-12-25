@@ -1,6 +1,6 @@
 # Folio kernels
 
-[Architecture](../../docs/Folio-architecture.png) · [Paper experiments](../../docs/reproduce.md) · [Port validation](../../docs/backends.md) · [Ascend 8k training profile](../../docs/ascend-training.md)
+[Architecture](../../docs/Folio-architecture.png) · [Paper experiments](../../docs/reproduce.md) · [Port validation](../../docs/backends.md) · [Ascend training profiles](../../docs/ascend-training.md)
 
 The two-block Folio model shares the published 156-tensor state dictionary across backends. The accelerator code is grouped by operation here. The original numbered experiment directories retain compatibility links for existing loaders and build commands. Clone with symbolic links enabled.
 
@@ -14,9 +14,9 @@ The two-block Folio model shares the published 156-tensor state dictionary acros
 | Candidate lookup | [routing](ascend/routing) | [Sorted buckets](route.py) | [Sorted buckets](route.py) |
 | Candidate dot products and gradients | [matching](ascend/matching) | [CUDA](cuda/matching.cu) | [Metal](mps/matching.metal) |
 | Sliding window and joint reader | [window](ascend/window), [stack](ascend/stack), [prefill](ascend/reader), [decode](ascend/decode) | [CUDA forward and backward](cuda/reader.cu) | [Metal forward and backward](mps/reader.metal) |
-| On-device gradient updates | [Training](../block52/train52.py) | [CUDA Graph and fused AdamW](update.py) | [AdamW](update.py) |
-| Dense training loss | PyTorch | [CUDA](cuda/loss.cu) | [Metal](mps/loss.metal) |
-| Long training with host-memory replay | [engine](../block57/engine57.py), [backward](ascend/backward), [DMA](ascend/replay) | Resident training only | Resident training only |
+| On-device gradient updates | [8k LM training](ascend/train/deep.py), [mixed](../block52/train52.py) | [CUDA Graph and fused AdamW](update.py) | [AdamW](update.py) |
+| Dense training loss | [Ascend C](ascend/train/folio_train.cpp) | [CUDA](cuda/loss.cu) | [Metal](mps/loss.metal) |
+| Long training with host-memory replay | [engine](../block57/engine57.py), [fused updates](ascend/train/stream.py), [backward](ascend/backward), [DMA](ascend/replay) | Resident training only | Resident training only |
 | External index and KV | [SSD prefill](ascend/ssd), [Linux AIO](ascend/io) | [Stream](stream.py), Linux AIO or POSIX | [Stream](stream.py), POSIX |
 
 The CUDA and Metal kernels handle 4 heads of width 64. They read 65 local rows and up to 16 remote rows, apply the age decay to the positional half of each dot product and normalize jointly. A second output carries the first head's remote contribution. The backward kernels include its gradient and accumulate gradients from repeated KV locations. Candidate matching computes three local dot products and one state dot product without expanding a query × 64 × 240 tensor. The [learned mixture and confidence](../block42/model42.py) are shared with Ascend.
@@ -119,6 +119,10 @@ From runtime with CANN loaded, run `source env.sh` and `bash build.sh ascend`. T
 
 | Purpose | Command inside runtime |
 |---|---|
+| 8k language pilot, from scratch | `FOLIO_FAST_TRAIN=2 python block60/lm60.py 0 u4 pilot-deep pilot` |
+| 8k training, mixed weights | `python -m kernels.ascend.train.bench 0 folio deep 64` |
+| Check 64k replay against the reference | `python -m kernels.ascend.train.stream 0 folio check 64 2` |
+| Fused replay at 1M | `python -m kernels.ascend.train.stream 0 folio deep 1024 4` |
 | Published SSD speed intervals, 8k to 1M | `python kernels/ascend/ssd/measure_scan.py 0 1024` |
 | Earlier SSD path and free generation | `python block65/serve.py 0 folio free 1024` |
 | Full attention speed | `python block65/serve.py 0 full speed 1024` |

@@ -27,8 +27,8 @@ class Times(nn.Module):
             rate = rate.mean().expand_as(rate)
         return rate.view(1, 4, 1)
 
-    def write(self, v, m):
-        direction = F.normalize(m, dim=-1, eps=1e-5)
+    def write(self, v, m, *, normalize=F.normalize):
+        direction = normalize(m, dim=-1, eps=1e-5)
         context = (direction * v[:, None]).sum(-1)
         magnitude = (m * v[:, None]).sum(-1)
         cross = torch.bmm(direction, direction.transpose(1, 2)).flatten(1)

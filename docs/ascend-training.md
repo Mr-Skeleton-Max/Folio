@@ -1,54 +1,182 @@
-# Where the 8k training time goes on an Ascend 910B3
+# Training Folio on Ascend 910B3
 
-Folio-Mixed improved from **47,043 to 59,399 input tokens/s** in a two-device crossover. The fused full-attention control reached **108,425 tokens/s**. The comparison measures single-device updates with resident history. SSD decoding and the paper's long-sequence training with host replay use separate engines.
+The opt-in training path reaches **103,717–108,037 input tokens/s per card at 8k** across two crossovers and **40,358 at 1M**. It keeps both Folio blocks, the same Split Horizon scoring, the full vocabulary and the original candidate schedule. The 8k comparison uses the preceding optimized trainer as the baseline. The long-context comparison uses the paper's host-replay path. All four configurations in the 8k crossover use the same fast vocabulary loss and gradient clipping.
 
-## Paired results
+[Per-step records](validation/train-910b3-deep.jsonl) · [First optimization round](ascend-training-initial.md) · [Paper setup and data](reproduce.md) · [Ascend C and Python](../runtime/kernels/ascend/train)
 
-Each board ran every configuration, in opposite order. Each run started from the respective public mixed checkpoint, then consumed the first 24 distinct 8,192-token rows of PG19 train00 with 8,191 next-token labels per row. Four warmup updates precede twenty synchronized measurements. Both models use BF16 projections, all 32,000 vocabulary classes, unit gradient clipping and fused AdamW with learning rate 1e-5. The input starts in host memory. Timings include the transfer. Data loading, initialization, validation and profiling are outside the measured interval.
+## Single-device training
 
-| Model and path | Card 0 tok/s | Card 1 tok/s | Pooled tok/s | Forward ms | Backward ms | Clip + update ms | Wall ms |
+Both boards ran all four configurations, one in forward order and one in reverse. The pooled rate divides all timed tokens by the sum of both boards' elapsed times. It represents one card. A separate experiment below measures simultaneous two-card updates.
+
+### 8k resident training
+
+| Model | Path | Card 0 tok/s | Card 1 tok/s | Pooled tok/s | Forward ms | Backward ms | Clip + update ms | Wall ms | Peak MiB |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Folio | Previous | 62,953 | 60,696 | 61,804 | 61.43 | 68.83 | 1.80 | 132.55 | 2,128 |
+| Folio | New | 107,718 | 108,359 | **108,037** | 40.48 | 33.08 | 1.85 | 75.83 | 1,826 |
+| Full12 | Previous | 111,352 | 111,974 | 111,662 | 33.75 | 37.27 | 1.74 | 73.36 | 1,444 |
+| Full12 | New | 150,648 | 163,830 | **156,963** | 23.67 | 26.28 | 1.74 | 52.19 | 1,522 |
+
+The new path saves 56.72 ms per Folio update, including 35.75 ms in backward. Training starts from each model's released mixed checkpoint. Each run takes four warmup steps, then 64 timed steps on PG19 train00 rows 4–67, one row per update. Each row has 8,192 input tokens and 8,191 next-token targets. Timings cover input transfer, gradient clearing, forward, backward, clipping at unit norm, fused AdamW at 1e-5 and step synchronization. Data loading, checkpoint I/O and profiler hooks are outside these timings. Phase boundaries use NPU events. Forward includes the vocabulary loss and its internal gradient calculation. Peak is the larger of the two boards' maximum allocated tensor memory.
+
+### Early address exploration
+
+The curriculum expands the number of candidate slots per token in both blocks. The previous 8k implementation fell back to gathering each candidate's features when exploration was active. The new path computes similarities in 64-slot tiles and ranks the complete list once. Padding is removed before ranking and confidence normalization.
+
+| Training steps | Slots | Previous tok/s | New tok/s | Speedup | Previous → new peak MiB |
+|---|---:|---:|---:|---:|---:|
+| 1–500 | 160 | 9,467 | 81,679 | **8.63×** | 6,243 → 1,984 |
+| 501–1,250 | 112 | 12,802 | 86,965 | **6.79×** | 4,854 → 1,958 |
+| 1,251 onward | 64 | 61,804 | 108,037 | **1.75×** | 2,128 → 1,826 |
+
+The two expanded budgets use independent 4 + 16 step crossovers at fixed exploration settings and the same starting weights. The last row repeats the resident result. These rates measure individual phases.
+
+### Sustained training from initialization
+
+Each model trained for 2,048 updates from seed 3501, reading all 16,777,216 input tokens of the first PG19 shard in order. Both processes saved a checkpoint at 1,024, exited, restarted and restored optimizer and RNG state. The input digests agree at every logged step. This run uses the standard 40,960-step learning-rate schedule with the optional pause argument.
+
+| Model | Step 100 dev PPL | 500 | 1,024 | 1,250 | 2,048 | Training seconds | Input tok/s |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Folio base | 46,121 | 48,002 | 47,043 | 67.44 | 100.23 | 5.73 | 174.14 |
-| Folio fast | 59,906 | 58,900 | 59,399 | 64.36 | 71.00 | 1.92 | 137.92 |
-| Full base | 96,930 | 101,754 | 99,284 | 40.47 | 37.91 | 3.24 | 82.51 |
-| Full fast | 103,663 | 113,646 | 108,425 | 35.27 | 37.92 | 1.73 | 75.55 |
+| Folio | 4,430.04 | 317.89 | 177.68 | 146.36 | 110.81 | 185.308 | 90,537 |
+| Full12 | 4,030.72 | 307.46 | 199.01 | 168.61 | 126.51 | 104.630 | 160,348 |
 
-Pooled throughput divides the total number of input tokens by the sum of measured times. These are per-card rates. NPU events delimit the three phases. The forward interval includes zeroing gradients and the vocabulary projection's internal gradient calculation. Wall time also covers synchronization and metrics. A separate 100-step Folio run reached 61,442 tokens/s.
+Folio averaged 79,337, 85,475 and 105,782 tokens/s in the three successive phases. These rates include cold steps and exclude validation, startup and checkpoint I/O. The trainer synchronizes at logging boundaries. Folio used card 0 and Full12 card 1. Perplexities are early observations on the same 32 validation rows, 5% into a single-seed run. Validation uses the standard logits path and has a separate memory cost. The recorded process peaks reached 4,055 MiB and 2,395 MiB during the first half.
 
-[Raw measurements](validation/train-910b3.jsonl) include each step in milliseconds, loss and pre-clip norm, peak allocated MiB, four gradient comparisons per model, and instrumented probes. The initial exploratory runs use 10 timed steps on the earlier code. The paired runs share the updated remote-value vector kernel and int32 expiry comparison. Both full-attention paths use 8,192-query fused causal attention with Split Horizon. Both base paths use head54 with 512-row tiles. Both fast paths use 2,048-row fused loss tiles and combined gradient clipping. Folio also switches to vectorized candidate gradients, avoids a redundant index offset for batch one and parallelizes the three-channel gate reduction.
+## Long contexts
 
-## Why sparse work can still be slower
+Folio processes 32,768-token chunks and replays earlier chunks from host memory during backward. Full12 uses the vendor's fused causal attention and gradient with 8,192-query tiles. The new path accelerates both models. Switching to the replay engine changes the cost per token, so the 8k resident measurement belongs in a separate table.
 
-For rows 4 through 23, each Ledger layer has a mean of 9,768,748 legal query-key pairs. Count each source from its position through the later of its replacement and its 64th successor, clamped to the end. Count the replacement query itself. Twelve full layers have 402,702,336 pairs per sequence. Two Ledger layers, six local layers and two readers with at most 81 rows have at most 24,047,000 on average, rounding the reader budget up to all 8,192 queries. These counts omit the head dimension. Two mechanisms reduce the realized savings.
+| Input | Folio previous tok/s | Folio new tok/s | Gain | Full12 previous tok/s | Full12 new tok/s | New Folio / new Full12 | New peak MiB Folio / Full12 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 32k | 45,647 | 56,720 | 24.3% | 66,151 | 78,891 | 0.72× | 3,856 / 4,184 |
+| 64k | 44,105 | 59,820 | 35.6% | 40,155 | 44,117 | 1.36× | 4,682 / 7,774 |
+| 128k | 42,866 | 55,713 | 30.0% | 21,900 | 22,948 | 2.43× | 5,471 / 14,992 |
+| 256k | 39,876 | 50,186 | 25.9% | — | — | — | 6,310 / — |
+| 512k | 38,552 | 46,051 | 19.5% | — | — | — | 7,619 / — |
+| 768k | 36,257 | 43,106 | 18.9% | — | — | — | 8,257 / — |
+| 1M | 31,726 | 40,358 | 27.2% | — | — | — | 8,944 / — |
 
-1. **Masked work.** The resident Ledger kernel accepts two 8,192 by 8,192 score domains. Each sliding layer submits tiles of 512 queries by up to 576 keys. A causal mask controls visibility while the kernel still has to schedule tiles. The exposed shape bounds the work submitted. Hardware may skip subtiles. A compact variant passed exact visibility checks but changed discrete route choices after BF16 reductions. We retained the original attention layout.
-2. **Shared work.** With one multiply-add counted as two FLOPs, approximate QK and AV training work by 12 times width times legal pairs. This gives 1,237 GFLOPs for full attention and up to 74 for Folio. Vocabulary projection costs about 403 GFLOPs for either model. QKV, output and gated FFN projections cost approximately 416 and 395 GFLOPs respectively. This partial accounting excludes routing, state updates, normalization, masked work, memory traffic and rematerialization. The resulting 2.36 ratio describes only these idealized dense products.
+The first measured length where Folio leads is 64k. At 32k through 128k each card ran one warmup and five measured updates per arm and length. At 256k and above, card 0 ran both Folio paths with one warmup and three measured updates per configuration. The order alternated by length, beginning with the reference at 256k. A separate source build ran on a disjoint set of CPU cores during the 256k–768k sweep. At 1,048,576 tokens the new path took 26.31, 25.90 and 25.73 seconds. The peak increased from 8,914.6 to 8,943.7 MiB. The separate host history reached 8,535.9 MiB in both runs. Host history counts the replay engine's allocations only. Process RSS and allocator statistics describe different memory pools.
 
-The initial CANN trace recorded two MatMulV2 tasks of 15.33 and 15.32 ms immediately after the gate softmax backward. Each 3 by 3 weight gradient contracts approximately 524,288 candidate rows. A separate run changing that contraction alone to batched partial products reduced the step from 180.01 to 147.10 ms. The final version sums parallel outer products. In its trace the longest task with the same MatMulV2 name took 0.64 ms. The two traces recorded 3,297 and 2,840 kernel-detail entries. Trace entries include backend implementation tasks. Profiler overhead and gaps between recorded tasks make them unsuitable for inferring an absolute device idle percentage.
+Inputs are contiguous slices from the released train.bin beginning at row 1,024 and advancing by 128 rows per update. Each record includes a digest of the int64 input. The same length and step have matching digests across all measured configurations. The step includes transfer, loss on all next-token targets, backward, unit clipping and AdamW with learning rate 5e-6 times the one-based step number. The 1M run measures training with RAM replay. SSD generation uses a separate engine. The [paper comparison](reproduce.md) retains the original 1M Full12 result.
 
-Separate event probes on the fast path measured 15.63 ms for six local layers and reader projections, 12.31 ms for the two sparse readers, 11.78 ms for routing, 6.84 ms for Ledger attention layers, 5.84 ms for token-state updates and 3.55 ms for the training head. These are forward regions. Routing includes the 3.44 ms bucket lookup. Nested events in the raw log overlap their parents. The next optimization targets are the sparse reader and route, including their backward passes.
+## What changed
 
-## Correctness and reproduction
+- **QKV and Split Horizon.** One vector kernel normalizes projected queries and keys, rotates the positional channels and writes the attention layout. Its adjoint merges overlapping window gradients. The resident Ledger layers share one visibility mask and store a single key/value sequence per layer instead of repeating it across query tiles. Full12 uses the same packing code.
+- **Per-token state.** Two passes perform six local and seven strided scan stages. A 64-row halo preserves segment boundaries. The reverse scan reads in reverse order directly. The inverse permutation replaces a general scatter-add when each row occurs once.
+- **Addressing and sparse reading.** The first block retains the reference ordering of gate arithmetic and reader reductions, since its output affects the second block's discrete choices. Both readers share a fused backward over 65 local and up to 16 remote rows. The second reader also uses the fused forward. The encoder uses the reference straight-through gradient at quantization. Hash lookup and discrete page IDs receive no gradient. The loss still trains the address features through continuous confidence scores and the reader.
+- **Long replay.** The new path reuses packed projections and the sparse history gradient kernel, merges adjacent local gradients directly, parallelizes the gate reduction and evaluates the vocabulary in 2,048-row tiles. The replay scheduler caches the two operation sequences separately.
 
-At identical weights, four sequences gave zero changed output slots across both Folio selectors (262,128 slots including empty ones). Maximum absolute loss difference was 1.44e-6 or less. The lowest full-gradient cosine was 0.9999971 for Folio and 0.9999945 for full attention. BF16 gradient accumulation order changes with vocabulary tiling. These short checks evaluate implementation consistency. Each model also completed a separate four-update from-scratch pilot, validation and checkpoint save.
+## Why 8k still favors full attention
 
-Follow the [Ascend environment guide](reproduce.md) and fetch both mixed checkpoints and LM data. Inside runtime, after sourcing the vendor environment, rebuild the libraries, including the new vocabulary kernel. A previously built tree only needs the two build commands below. Use a fresh directory for the pilot.
+The 64 timed PG19 rows average 1,933 distinct token types and 9,695,504 legal query-key pairs per Ledger layer. Count a row through its replacement query or its 64th successor, whichever comes later, clamped to the sequence end. Six local layers add 530,400 pairs each. With two readers capped at 81 positions per query, Folio has at most 23.90 million pairs on average. Full12 has 402.70 million. Both counts omit the head dimension.
+
+This **16.85×** ratio applies to visible pairs. The two Ledger layers each submit an 8,192 × 8,192 masked domain. Sliding layers submit 512 × 576 tiles. Their shapes cover 6.92× and 8.90× the legal pairs respectively. The device may skip subtiles. These ratios describe submitted shapes, not measured FLOPs.
+
+The vocabulary alone costs about 403 GFLOPs per update for either model. QKV, output and feed-forward projections add roughly 395 GFLOPs for Folio and 416 for Full12. The dense sublayers use widths of 704 in ten Folio layers and 576 in twelve Full12 layers. Counting a multiply-add as two FLOPs, the ideal training work for QK and AV is approximately 12 × width × legal pairs, or at most 73.4 GFLOPs for Folio versus 1,237 for Full12. These products give a ratio near **2.36×** before accounting for masks, state scans, routing, memory traffic, kernel launches and replay.
+
+### Measured operator costs
+
+In a separate 16-step NPU-event probe, the Ledger and window attention calls together saved 15.68 ms relative to Full12's causal attention. Address operations and sparse reads alone took 21.23 ms. The additional state work, projections, pointwise operators and dispatch overhead also affect elapsed time.
+
+| Selected forward + backward intervals | Folio ms | Full12 ms |
+|---|---:|---:|
+| Fused attention calls | 8.83 Ledger + 5.50 window | 30.01 causal |
+| Address encoding, similarity and ranking | 8.92 | — |
+| Sparse reader pair | 12.31 | — |
+| Affine state scans | 2.53 | — |
+| Packed QKV normalization, position and layout | 3.83 | 4.66 |
+| Vocabulary loss including logits and gradients | 3.59 | 3.84 |
+| All other work and instrumentation | 48.92 | 22.50 |
+| Instrumented step | 94.42 | 61.01 |
+
+Folio ran on card 0 and Full12 on card 1. Events bracket selected operations and the corresponding autograd nodes. The attention entries exclude the linear projections. The unclassified interval includes the FFNs, matrix projections, alignment, feature construction, optimizer and gaps between events. Hooks raise total time relative to the uninstrumented crossover. A separate set of nested forward probes (`profile` in the log) has overlapping intervals.
+
+The CANN kernel-details exports contain 2,841 entries for previous Folio, 1,434 for new Folio and 711 for new Full12. The RMSNorm entries fell from 47 to 27 for Folio. The previous trace included 30 IndexAdd tasks and 69 related casts. These entries disappear from the new trace. CANN omits some custom and fused work from this export, so only use it to inspect named tasks. Elapsed times and idle fractions cannot be reconstructed by summing these entries.
+
+## Synchronous data parallelism
+
+Two 910B3s connected by HCCS process different PG19 rows. Each rank contributes 8,192 tokens per update. The benchmark averages one packed FP32 gradient buffer, broadcasts the clipping norm, clips and runs AdamW. It checks the first reduction against an independent concatenation of gradients and verifies bitwise equality of both final parameter buffers. The two-card rates include communication.
+
+| Path | Combined tok/s | Scale vs one card | Synchronize + clip ms, ranks 0 / 1 | Peak MiB per card |
+|---|---:|---:|---:|---:|
+| Folio previous | 117,344 | 1.90× | 10.71 / 4.33 | 2,048 |
+| Folio new | **190,192** | **1.76×** | 11.54 / 4.39 | 1,746 |
+| Full12 new | 300,361 | 1.91× | 6.03 / 4.01 | 1,426 |
+
+After four warmups, throughput uses 96 × 16,384 input tokens divided by the longer sum of rank times. The synchronization interval includes waiting for the slower rank. Folio's gradient buffer is 66,301,592 bytes. The new Folio run spends 74.60 and 81.74 ms outside synchronization and clipping on ranks 0 and 1. Both processes were restricted to the allocated host cores, 40–55 and 56–71. This benchmark measures synchronous updates. The checkpointed language trainer runs on one device per model.
+
+## Numerical checks
+
+The checks compare at **identical weights** before updating. They cover full gradients and selected slots from both Folio blocks, including empty slots. The 8k comparison counts four slots for all 8,192 lower queries and four for the first 8,191 upper queries. The streamed path records both blocks at every position. All **15,335,080** Folio slot values in this panel agreed with the reference. The gradient and loss differences below reflect finite-precision changes in the reduction order.
+
+| Check | Inputs | Max absolute loss difference | Min gradient cosine | Max relative gradient error |
+|---|---:|---:|---:|---:|
+| Folio 8k, ordinary | 64 | 2.63e-5 | 0.9999959 | 0.284% |
+| Folio 8k, expanded slots | 8 + 8 | 2.34e-5 | 0.9999961 | 0.276% |
+| Folio 8k, stress | 6 | 1.63e-5 | 0.9999991 | 0.127% |
+| Full12 8k | 32 | 9.54e-7 | 0.9999936 | 0.363% |
+| Folio 32k / 64k | 1 + 2 | 1.20e-6 | 0.9999987 | 0.164% |
+| Full12 32k / 64k | 1 + 2 | 9.54e-7 | 0.9999982 | 0.184% |
+| Folio 1M | 1 | 7.46e-8 | 0.9999999 | 0.016% |
+
+Stress rows include constant, periodic (4, 65 and 127), unique and seeded random tokens. The tests use the published model dimensions and complete next-token labels. The reported differences describe these inputs. Different gradient reductions can change later training trajectories.
+
+## Independent build check
+
+A separate source tree was populated from the runtime sources with only the data and model directories linked to the test data. The full default Ascend build produced 25 shared libraries after fixing the decode module's relative include. Training used the new tree's import paths. Both models passed 8k and 64k same-weight checks. These repeated checks are separate from the panel above.
+
+The isolated build repeated the 4 + 64 step crossover on each card. Folio improved from **62,003 to 103,717 tok/s** (1.67×). Full12 improved from 108,760 to 159,478 tok/s (1.47×). These are independent repetitions of the 8k comparison. The first crossover's 108,037 tok/s and the rebuilt crossover's 103,717 cover a 4% spread. All sustained, parallel and long-sweep measurements above use the first installation.
+
+## Reproduce
+
+Use the [environment instructions](reproduce.md) to load CANN and run `python3 fetch.py all` from the root. These measurements used CANN 8.0.RC2, PyTorch 2.1.0 and torch_npu 2.1.0.post3. For the first installation the test host rebuilt the training library and reused the existing compatible attention, matching, queue and replay libraries. A fresh clone needs the complete build. Run commands below inside `runtime`.
 
 ```bash
 source env.sh
-bash block53/ascend/build.sh
-bash kernels/ascend/train/build.sh
-python -m kernels.ascend.train.ce 0
-python -m kernels.ascend.train.verify 0 folio
-python -m kernels.ascend.train.verify 1 full
-python -m kernels.ascend.train.bench 0 paired forward 20 &
+bash build.sh ascend
+
+# Crossover. Use the same two commands with "explore" and 16 steps for early training.
+python -m kernels.ascend.train.bench 0 crossover forward 64 &
 first=$!
-python -m kernels.ascend.train.bench 1 paired reverse 20
+python -m kernels.ascend.train.bench 1 crossover reverse 64
 wait "$first"
-python -m kernels.ascend.train.parts 0 fast
-python -m kernels.ascend.train.bench 0 folio fast 100
-FOLIO_FAST_TRAIN=1 python block60/lm60.py 0 u4 pilot-fast pilot
-FOLIO_FAST_TRAIN=1 python block60/lm60.py 1 full12 pilot-fast pilot
+
+# Separate diagnostic jobs
+python -m kernels.ascend.train.parts 0 deep
+python -m kernels.ascend.train.budget 0 folio
+python -m kernels.ascend.train.budget 1 full
+python -m kernels.ascend.train.bench 0 folio deep 16 /tmp/folio-trace-new
+
+# Two-card synchronized benchmark
+torchrun --standalone --nproc-per-node=2 --module kernels.ascend.train.parallel folio deep 96
+
+# Same-weight checks
+python -m kernels.ascend.train.verify 0 folio deep 64
+python -m kernels.ascend.train.verify 0 folio deep 8 1
+python -m kernels.ascend.train.verify 0 folio deep 8 2
+python -m kernels.ascend.train.verify 0 folio deep 6 0 stress
+python -m kernels.ascend.train.verify 1 full deep 32
+python -m kernels.ascend.train.stream 0 folio check 64 2
+python -m kernels.ascend.train.stream 0 folio check 1024 1
+
+# Long-context updates. Length is in units of 1024. Discard step zero.
+python -m kernels.ascend.train.stream 0 folio deep 64 6
+python -m kernels.ascend.train.stream 0 full deep 64 6
+python -m kernels.ascend.train.stream 0 folio deep 1024 4
 ```
 
-A fifth argument to a single-model benchmark selects an output directory for a separate profiled step. The new path is opt-in for the language trainer. The original address exploration schedule runs during early Folio training. The fused loss expects dense, valid next-token labels only. Resume using the same source revision and training mode.
+Use `fast` for the previous 8k and parallel benchmarks and `base` for the previous long path. The long driver accepts 32, 64, 128, 256, 512, 768 and 1024 for Folio and up to 128 for Full12. At longer lengths the original Full12 benchmark uses a separate replay strategy. The 8k driver expects a single contiguous int64 sequence, four heads of width 64 and the 32,000-class vocabulary. It computes all 8,191 predictions.
+
+### Language training
+
+Set `FOLIO_FAST_TRAIN=2` for the new path, `1` for the previous optimized version or leave it unset for the original training path. Start in a fresh directory. The optional final argument pauses after a regular checkpoint at a multiple of 1,024. The schedule still spans 40,960 updates. Omit the final argument to train to completion. Resume from the same source revision with the same mode. The trainer checks the source digest.
+
+```bash
+export FOLIO_FAST_TRAIN=2
+python block60/lm60.py 0 u4 pilot-deep pilot
+python block60/lm60.py 0 u4 sustained fresh 1024
+python block60/lm60.py 0 u4 sustained resume 2048
+```
+
+Use `full12` in place of `u4` for the matched full-attention control. The two models write separate subdirectories.
