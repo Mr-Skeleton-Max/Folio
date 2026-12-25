@@ -88,3 +88,33 @@ def pages(tape):
     if n < 0:
         raise ValueError("non-causal selected page")
     return out, old[:n]
+
+
+def initial_layout(raw, prev, ends, width):
+    """Produce the chronological and stable token-type permutations in pinned memory."""
+    n = 32768
+    assert raw.device.type == "cpu" and raw.dtype == torch.long and raw.shape == (n,)
+    raw = raw.contiguous()
+    for a in (prev, ends):
+        assert a.dtype == np.int64 and a.flags.c_contiguous and a.shape == (n,)
+    op = ops().initial_layout
+    op.argtypes = [C.c_void_p] * 8 + [C.c_int]
+    op.restype = C.c_int
+    order = torch.empty(n, dtype=torch.long, pin_memory=True)
+    undo = torch.empty_like(order, pin_memory=True)
+    valid = torch.empty(n, dtype=torch.bool, pin_memory=True)
+    pos = torch.empty((64, width), dtype=torch.int32, pin_memory=True)
+    expiry = torch.empty_like(pos, dtype=torch.float32, pin_memory=True)
+    if op(
+        raw.data_ptr(),
+        ends.ctypes.data,
+        prev.ctypes.data,
+        order.data_ptr(),
+        undo.data_ptr(),
+        valid.data_ptr(),
+        pos.data_ptr(),
+        expiry.data_ptr(),
+        width,
+    ):
+        raise ValueError("invalid initial Ledger layout")
+    return pos, order, undo, valid, expiry

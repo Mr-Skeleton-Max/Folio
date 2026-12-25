@@ -127,9 +127,49 @@ A second, single-board diagnostic kept all activations on the device. At 32k the
 
 For length scaling within the standard streaming policy, the 1M endpoint below retains 87.0% of its matched 32k baseline. As a separate comparison across implementations, 57,071 at 1M is 29.9% of the specialized 8k rate above.
 
+### Continuous 32k training
+
+Across two runs with reversed length orders, Folio averaged **182,605 tokens/s at 32k** and **187,242 tokens/s at 8k**. The 32k throughput reached 97.5% of the 8k rate and improved by 32.2% over the previous direct path. Each 32k update uses a single causal sequence, all 32,767 next-token targets and one optimizer step. The four bands partition queries only. Queries in the last band can read surviving rows from the first.
+
+[Training and layout measurements](validation/train-910b3-bands.jsonl) · [Benchmark](../runtime/kernels/ascend/train/lengths.py) · [State scan](../runtime/kernels/ascend/train/state.cpp) · [Ledger layout](../runtime/block57/layout57.py) · [KV transfer and adjoint](../runtime/kernels/ascend/backward/ledger57.cpp)
+
+| Implementation | 8k tok/s | 32k tok/s | 32k ms/update | 32k peak MiB |
+|---|---:|---:|---:|---:|
+| Previous direct path at 32k (3d01a0e) | 188,323 | 138,082 | 237.31 | 6,673 |
+| Cached geometry, native layout, head-major KV and fused state scan | 193,293 | 171,712 | 190.83 | 6,707 |
+| Four widths for Ledger attention | 190,156 | **184,529** | **177.58** | 6,639 |
+| Repeat with length order swapped | 184,415 | 180,720 | 181.32 | 6,506 |
+
+Both 910B3s ran independently with opposite length orders. Each case started with the mixed checkpoint and fresh AdamW at 1e-5. Measurements include input transfer, gradient reset, forward, backward, clipping, update and device synchronization. Each board ran four warmups and 40 timed updates per length. Step i starts at PG19 row 1024 + 128i. The 8k path reads the first row and the 32k path reads four consecutive rows. Input digests match across revisions at each length. Rates pool tokens over summed single-board times. All 8k cases use the same resident algorithm. Its peak includes any persistent 32k buffers from earlier work in the process.
+
+**Where the time went.** Fixed positional coefficients and the initial sliding window are reused. A stable counting sort groups repeated token types. The host advances the list of live positions chronologically, exporting expiry values alongside row IDs. The device scan folds the write weights and reset flags into its first stage. Its adjoint traverses the groups in reverse order, avoiding two full tensor reversals. The 32k candidate lookup stays on the device.
+
+Each group of 512 queries requires a different union of causal keys. Across the 40 timed inputs, the average group needed 3,246 keys. Padding every group to the widest one in its sequence required 4,853 columns on average. With four consecutive bands of 16 groups, each rounded to 64 columns, the mean fell to 3,728. This cuts the padded Ledger score area by 23.2% and saves 13.26 ms per update. Shared KV gradients from all bands accumulate into one FP32 buffer before conversion to BF16. The 512-query positional origin, per-query mask, sliding window and sparse reader budget stay fixed.
+
+**Checks.** All 12,058,624 selected page slots matched the reference across four 32k inputs on both boards and one each at 64k, 128k and 1M. The 64k case used zero device history budget. The largest absolute loss difference was 9.54e-7 and the largest relative gradient difference was 0.1265%. For 40 texts and five constructed inputs, the host plan matched stable sorting, live positions, expiries and padding in every group.
+
+**Continuous long-sequence check.** We repeated the earlier [head-major replay](#head-major-ledger-replay) experiment with the same 11 GiB history allowance. Each board ran one warmup per length followed by 40 measured 32k updates and eight measured 1M updates. Board, step, input digest and history limit matched for all 100 records. This separate run uses the streaming benchmark's learning-rate ramp.
+
+| Revision | 32k tok/s | 1M tok/s | Retention | 1M peak GiB |
+|---|---:|---:|---:|---:|
+| 3d01a0e | 136,528 | 115,705 | 84.75% | 20.49 |
+| Current | 181,929 | 115,852 | 63.68% | 20.52 |
+
+The 32k rate rose 33.3%. The 1M change was +0.13%, with opposite signs on the two boards. Only the first tile reuses the initial layout. The four-band attention and the state scan with zero incoming history apply to single-tile updates. The 32 tiles at 1M share history, propagate gradients across boundaries and replay the prefix. At this new 32k rate, 80% retention would require 145,543 tokens/s at 1M, or 7.20 seconds per step compared with 9.05 measured.
+
+Run from `runtime` after loading CANN, rebuilding with `bash build.sh ascend` and sourcing `env.sh`. Use the published mixed weights and the same `../train.bin` as the streaming benchmark. Each command below describes one independent run.
+
+```bash
+python -m kernels.ascend.train.lengths 0
+python -m kernels.ascend.train.lengths 1 --reverse
+python -m kernels.ascend.train.stream 0 folio check-direct 32 4 11264
+python -m kernels.ascend.train.stream 0 folio direct 32 41 11264
+python -m kernels.ascend.train.stream 0 folio direct 1024 9 11264
+```
+
 ### Head-major Ledger replay
 
-With the same 11 GiB history budget, the two-block model retained **84.75%** of its 32k training rate at 1,048,576 tokens. Throughput at 1M rose by **5.87%** relative to `3def1aa`. The 32k single-tile path has no prefix to replay and follows the same code as before.
+At revision `3d01a0e` with an 11 GiB history budget, the two-block model retained **84.75%** of its 32k training rate at 1,048,576 tokens. Throughput at 1M rose by **5.87%** relative to `3def1aa`. The 32k single-tile path has no prefix to replay and follows the same code as before.
 
 [Update records and diagnostics](validation/train-910b3-heads.jsonl) · [Ascend C transfers](../runtime/kernels/ascend/backward/ledger57.cpp) · [Native gradient](../runtime/block57/scatter57.py) · [Forward replay](../runtime/block56/reuse56.py)
 

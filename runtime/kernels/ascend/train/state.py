@@ -1,4 +1,4 @@
-"""Exclusive per-token affine scans for the 8192-token resident path."""
+"""Exclusive per-token affine scans for resident 8k and 32k sequences."""
 
 import torch
 from torch.nn import functional as F
@@ -21,6 +21,15 @@ class _Order(torch.autograd.Function):
 
 
 def _scan(x, w, same, heads, reverse):
+    if len(x) == 32768:
+        packed = x.new_empty((32768, heads, 104))
+        middle = torch.empty_like(packed)
+        out = x.new_empty((32768, heads, 96))
+        flags = 3 if reverse else 0
+        launch("initial_scan", (x, w, same, packed), heads, flags)
+        launch("initial_scan", (packed, w, same, middle), heads, flags + 1)
+        launch("initial_scan", (middle, w, same, out), heads, flags + 2)
+        return out
     packed = x.new_empty((8192, heads, 104))
     out = x.new_empty((8192, heads, 96))
     flags = 2 if reverse else 0
@@ -33,9 +42,10 @@ class _Previous(torch.autograd.Function):
     @staticmethod
     def forward(ctx, v, w, same):
         if (
-            v.shape != (8192, 96)
-            or same.shape != (8192, 1, 1)
-            or w.shape not in ((1, 4, 1), (8192, 1, 1))
+            len(v) not in (8192, 32768)
+            or v.shape != (len(v), 96)
+            or same.shape != (len(v), 1, 1)
+            or w.shape not in ((1, 4, 1), (len(v), 1, 1))
             or any(x.dtype != torch.float32 for x in (v, w, same))
         ):
             raise ValueError("expected four rates or one per-token write gate")
@@ -56,11 +66,11 @@ class _Previous(torch.autograd.Function):
         heads = m.shape[1]
         dy = _scan(g.contiguous(), w, same, heads, True)
         dv = torch.empty_like(v)
-        dw = v.new_empty(128, heads, 64)
-        launch("state_grad", (dy, v, m, w, dv, dw), heads)
+        dw = v.new_empty(len(v) // 64, heads, 64)
+        launch("state_grad", (dy, v, m, w, dv, dw), heads, int(len(v) == 32768))
         if heads == 4:
             return dv, dw.sum((0, 2)).view(1, 4, 1), None
-        return dv, dw.view(8192, 1, 1), None
+        return dv, dw.view(len(v), 1, 1), None
 
 
 def state(layer, history, group, *, tiled=False):

@@ -142,3 +142,42 @@ extern "C" int pack_starts(const int64_t *selected, int *offsets, int64_t *prior
         offsets[prior[i]] = -1;
     return size;
 }
+
+// First 32k tile. Before each group, keep exactly the live prefix in
+// chronological order, then include its 512 potential producers. The
+// device mask handles causality and replacements within that group.
+extern "C" int initial_layout(const int64_t *tokens, const int64_t *ends, const int64_t *prev,
+                              int64_t *order, int64_t *undo, bool *valid, int32_t *positions,
+                              float *expires, int width) {
+    constexpr int n = 32768, vocab = 32000;
+    if (width < 512 || width > n || width % 64) return 1;
+    int offset[vocab + 1] = {};
+    for (int i = 0; i < n; ++i) {
+        if (tokens[i] < 0 || tokens[i] >= vocab) return 1;
+        ++offset[tokens[i] + 1];
+    }
+    for (int i = 1; i < vocab; ++i) offset[i] += offset[i - 1];
+    for (int i = 0; i < n; ++i) {
+        int j = offset[tokens[i]]++;
+        order[j] = i;
+        undo[i] = j;
+        valid[j] = prev[i] >= 0;
+    }
+    int live = 0;
+    for (int start = 0; start < n; start += 512) {
+        int used = 0;
+        for (int j = 0; j < live; ++j) {
+            int p = positions[j - width];
+            if (ends[p] >= start) positions[used++] = p;
+        }
+        if (used + 512 > width) return 1;
+        for (int p = start; p < start + 512; ++p) positions[used++] = p;
+        for (int j = 0; j < used; ++j) expires[j] = float(ends[positions[j]]);
+        std::fill(positions + used, positions + width, 0);
+        std::fill(expires + used, expires + width, -1.f);
+        live = used;
+        positions += width;
+        expires += width;
+    }
+    return 0;
+}

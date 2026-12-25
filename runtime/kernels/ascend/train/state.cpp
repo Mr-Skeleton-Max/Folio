@@ -11,7 +11,9 @@ __aicore__ inline G gm(GM_ADDR p) {
 }
 // Compute 6 local and 7 strided doubling stages. The 64-row halo
 // retains the exact segment order, even when the whole row is one token.
-template <bool Back, bool Across> __aicore__ inline void scan(G x, G w, G ok, G y, int h) {
+template <bool Back, bool Across, int Length = 8192, int Group = 64>
+__aicore__ inline void scan(G x, G w, G ok, G y, int h) {
+    constexpr int T = Length, N = Group, R = 2 * N;
     TPipe pipe;
     TBuf<QuePosition::VECCALC> buf;
     pipe.InitBuffer(buf, 31000 * 4);
@@ -103,7 +105,7 @@ extern "C" __global__ __aicore__ void state_scan(GM_ADDR x, GM_ADDR w, GM_ADDR o
 namespace state {
 // Finish the derivative of the exclusive state. Each tile owns all
 // time scales of its input, so dV needs no atomics.
-template <int H> __aicore__ inline void finish(G dy, G x, G m, G weight, G dv, G dw) {
+template <int H, int T = 8192> __aicore__ inline void finish(G dy, G x, G m, G weight, G dv, G dw) {
     constexpr int C = 64, K = C * D;
     TPipe pipe;
     TBuf<QuePosition::VECCALC> buf;
@@ -155,7 +157,11 @@ extern "C" __global__ __aicore__ void state_grad(GM_ADDR dy, GM_ADDR x, GM_ADDR 
                                                  GM_ADDR dv, GM_ADDR dw, GM_ADDR q, GM_ADDR s,
                                                  uint32_t heads, uint32_t flags) {
     using namespace state;
-    if (heads == 1)
+    if (flags && heads == 1)
+        finish<1, 32768>(gm(dy), gm(x), gm(m), gm(w), gm(dv), gm(dw));
+    else if (flags)
+        finish<4, 32768>(gm(dy), gm(x), gm(m), gm(w), gm(dv), gm(dw));
+    else if (heads == 1)
         finish<1>(gm(dy), gm(x), gm(m), gm(w), gm(dv), gm(dw));
     else
         finish<4>(gm(dy), gm(x), gm(m), gm(w), gm(dv), gm(dw));
@@ -165,41 +171,67 @@ extern "C" __global__ __aicore__ void state_grad(GM_ADDR dy, GM_ADDR x, GM_ADDR 
 // composes five doublings in UB. Reload the preceding group to keep the
 // same floating-point tree even across boundaries. Input and output share
 // the layout of scan35_stage; reversing the rows gives the adjoint.
-extern "C" __global__ __aicore__ void stream_scan(GM_ADDR x, GM_ADDR y, GM_ADDR c, GM_ADDR d,
-                                                  GM_ADDR e, GM_ADDR f, GM_ADDR g, GM_ADDR h,
-                                                  uint32_t heads, uint32_t stage) {
+namespace state {
+template <bool Back, bool Compact>
+__aicore__ inline void compose(G X, G Y, uint32_t heads, uint32_t stage) {
     constexpr int G = 32, D = 96, R = 2 * G;
     TPipe pipe;
     TBuf<QuePosition::VECCALC> buf;
     pipe.InitBuffer(buf, 2 * R * (D + 8) * 4);
     auto b = buf.Get<float>(), prev = b[R * D], a = prev[R * D], pa = a[R * 8];
-    auto X = state::gm(x), Y = state::gm(y);
     int rows = 32768 * heads;
     int stride = heads << (stage * 5);
     uint16_t sa = stride - 1, sb = (stride - 1) * 12;
     for (int j = GetBlockIdx(); j < rows / G; j += GetBlockNum()) {
         int at = j / stride * G * stride + j % stride;
-        int halo = j >= stride ? G : 0;
-        int start = at - halo * stride;
+        int halo = (Back ? at + stride * G < rows : j >= stride) ? G : 0;
+        int start = Back ? at : at - halo * stride;
         uint16_t n = G + halo;
         DataCopy(a, X[start * 8], {n, 1, sa, 0});
         DataCopy(b, X[rows * 8 + start * D], {n, 12, sb, 0});
         PipeBarrier<PIPE_ALL>();
         for (int gap = 1; gap < G; gap *= 2) {
             int k = n - gap;
-            Adds(prev, b, 0.f, k * D);
-            Adds(pa, a, 0.f, k * 8);
+            int from = Back ? gap : 0, to = Back ? 0 : gap;
+            Adds(prev, b[from * D], 0.f, k * D);
+            Adds(pa, a[from * 8], 0.f, k * 8);
             PipeBarrier<PIPE_V>();
-            MulAddDst(b[gap * D], prev, a[gap * 8], 64, k, {1, 1, 0, 12, 12, 1});
-            MulAddDst(b[gap * D + 64], prev[64], a[gap * 8], 32, k, {1, 1, 0, 12, 12, 1});
+            MulAddDst(b[to * D], prev, a[to * 8], 64, k, {1, 1, 0, 12, 12, 1});
+            MulAddDst(b[to * D + 64], prev[64], a[to * 8], 32, k, {1, 1, 0, 12, 12, 1});
             PipeBarrier<PIPE_V>();
-            Mul(a[gap * 8], a[gap * 8], pa, k * 8);
+            Mul(a[to * 8], a[to * 8], pa, k * 8);
             PipeBarrier<PIPE_V>();
         }
         PipeBarrier<PIPE_ALL>();
+        int skip = Back ? 0 : halo;
         if (stage < 2)
-            DataCopy(Y[at * 8], a[halo * 8], {G, 1, 0, sa});
-        DataCopy(Y[rows * 8 + at * D], b[halo * D], {G, 12, 0, sb});
+            DataCopy(Y[at * 8], a[skip * 8], {G, 1, 0, sa});
+        int base = Compact && stage == 2 ? 0 : rows * 8;
+        DataCopy(Y[base + at * D], b[skip * D], {G, 12, 0, sb});
         PipeBarrier<PIPE_ALL>();
     }
+}
+} // namespace state
+extern "C" __global__ __aicore__ void stream_scan(GM_ADDR x, GM_ADDR y, GM_ADDR c, GM_ADDR d,
+                                                  GM_ADDR e, GM_ADDR f, GM_ADDR g, GM_ADDR h,
+                                                  uint32_t heads, uint32_t stage) {
+    state::compose<false, false>(state::gm(x), state::gm(y), heads, stage);
+}
+
+// The initial 32k sequence has no incoming state. Fuse the weights and
+// reset flags into the first stage, then scan backwards in place order
+// for the adjoint. Stage 2 returns only the 96 value channels.
+extern "C" __global__ __aicore__ void initial_scan(GM_ADDR x, GM_ADDR w, GM_ADDR ok, GM_ADDR out,
+                                                   GM_ADDR p, GM_ADDR q, GM_ADDR r, GM_ADDR s,
+                                                   uint32_t heads, uint32_t flags) {
+    using namespace state;
+    auto X = gm(x), W = gm(w), M = gm(ok), Y = gm(out);
+    if (flags == 0)
+        scan<false, false, 32768, 32>(X, W, M, Y, heads);
+    else if (flags == 3)
+        scan<true, false, 32768, 32>(X, W, M, Y, heads);
+    else if (flags < 3)
+        compose<false, true>(X, Y, heads, flags);
+    else
+        compose<true, true>(X, Y, heads, flags - 3);
 }

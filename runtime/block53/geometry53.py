@@ -156,6 +156,15 @@ def scan(tape, first, hist):
         v = _Order.apply(hist[0], order, undo)
     else:
         v = hist[0].index_select(0, order)
+    if matrix == "direct" and tape.length == n == 32768:
+        from kernels.ascend.train.state import _Previous
+
+        same = ok.float()
+        m = _Previous.apply(v, first.rate(), same)
+        trace = _Previous.apply(v, _write(first, v, m), same)
+        return tape.normalize(
+            _Order.apply(trace[:, 0], undo, order)[None], dim=-1, eps=1e-5
+        )
     init = v.new_zeros((n, 480))
     if len(take):
         init = init.index_copy(

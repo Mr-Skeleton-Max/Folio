@@ -363,6 +363,91 @@ class Collect(Gather):
         return gather(kv, flat, width, right)
 
 
+class BandCollect(torch.autograd.Function):
+    """Expand only live bands. All bands update the same FP32 producer gradients."""
+
+    @staticmethod
+    def forward(ctx, kv, bands):
+        from scatter57 import _submit
+
+        outputs = []
+        ctx.save_for_backward(*(t for idx, right, _ in bands for t in (idx, right)))
+        for idx, right, _ in bands:
+            count, width = idx.shape
+            k = kv.new_empty(count, 4, width, 64)
+            v = torch.empty_like(k)
+            _submit("expand_part", k, v, right, idx, kv, width, count)
+            outputs.extend((k, v))
+        return tuple(outputs)
+
+    @staticmethod
+    def backward(ctx, *grads):
+        from scatter57 import _submit
+
+        dest = grads[0].new_zeros((ROWS, 512), dtype=torch.float32)
+        saved = ctx.saved_tensors
+        for i in range(0, len(grads), 2):
+            idx, right = saved[i : i + 2]
+            count, width = idx.shape
+            _submit(
+                "merge_part",
+                grads[i].contiguous(),
+                grads[i + 1].contiguous(),
+                right,
+                idx,
+                dest,
+                width,
+                count,
+            )
+        return dest.bfloat16(), None
+
+
+def band_attention(qq, kv, bands):
+    import torch_npu
+    from scatter57 import heads
+
+    queries = heads(qq).chunk(len(bands))
+    expanded = BandCollect.apply(kv, bands)
+    result = []
+    for j, (_, _, mask) in enumerate(bands):
+        k, v = expanded[2 * j : 2 * j + 2]
+        result.append(
+            torch_npu.npu_fusion_attention(
+                queries[j],
+                k,
+                v,
+                4,
+                "BNSD",
+                atten_mask=mask,
+                scale=0.125,
+                keep_prob=1.0,
+                sparse_mode=1,
+                inner_precise=1,
+            )[0]
+        )
+    return torch.cat(result).transpose(1, 2).contiguous()
+
+
+class HeadCollect(torch.autograd.Function):
+    """Expand straight to native attention order, merge shared rows in FP32."""
+
+    @staticmethod
+    def forward(ctx, kv, flat, right):
+        from scatter57 import expand_heads
+
+        idx = flat.int().contiguous()
+        ctx.save_for_backward(idx, right)
+        ctx.count = len(kv)
+        return expand_heads(kv, idx, right)
+
+    @staticmethod
+    def backward(ctx, dk, dv):
+        from scatter57 import merge_heads
+
+        idx, right = ctx.saved_tensors
+        return merge_heads(dk, dv, right, idx, ctx.count), None, None
+
+
 def attention(layer, x, layout):
     import torch_npu
 
@@ -382,13 +467,22 @@ def attention(layer, x, layout):
         qc = qc * g.scale
     qq = torch.cat((qc, qp * g.left), -1).view(-1, 512, 256)
     kv = torch.cat((k, v), -1).reshape(ROWS, 512)
-    if i == 1 and tape.s < getattr(tape, "cut", 0):
+    if i == 1 and getattr(g, "bands", None):
+        y = band_attention(qq, kv, g.bands)
+    elif i == 1 and tape.s < getattr(tape, "cut", 0):
         y = layout.projected(qq, kv)
     else:
         tape.put(i, kv if i == 1 else kv[-64:], tail=i != 1)
         if len(g.prev):
             kv = torch.cat((tape.get(i, g.prev if i == 1 else None), kv))
-        kk, vv = Collect.apply(kv, g.flat, g.width, g.right)
+        by_head = tape.matrix_replay == "direct" and tape.length == ROWS
+        if by_head:
+            from scatter57 import heads
+
+            qq = heads(qq)
+            kk, vv = HeadCollect.apply(kv, g.flat, g.right)
+        else:
+            kk, vv = Collect.apply(kv, g.flat, g.width, g.right)
         save = i != 1 and getattr(tape, "direct_codes", False) and tape.s < tape.cut
         tag = tape.s, tape.block, i
         if save and tape.reverse:
@@ -409,13 +503,15 @@ def attention(layer, x, layout):
                 kk,
                 vv,
                 4,
-                "BSH",
+                "BNSD" if by_head else "BSH",
                 atten_mask=g.mask,
                 scale=0.125,
                 keep_prob=1.0,
                 sparse_mode=1,
                 inner_precise=1,
             )[:3]
+            if by_head:
+                y = y.transpose(1, 2).contiguous()
             if save:
                 # The fused gradient needs the attention output, maximum and
                 # denominator. Rebuild Q/K/V with the original halo on replay.

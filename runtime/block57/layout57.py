@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from copy import copy
+from functools import lru_cache
 from types import SimpleNamespace
 import time, math
 import numpy as np
@@ -11,8 +12,44 @@ import mask55, ooc53
 from rotate44 import pack
 
 
+@lru_cache(2)
+def first_window(make, device):
+    # A 32k initial window depends only on position. Never retain the tape
+    # or its per-batch Ledger mask, and never cache subsequent windows here.
+    from rotate44 import coefficients
+
+    t = SimpleNamespace(
+        n=32768,
+        s=0,
+        tau=torch.empty(0, device=device),
+        common={"cs": coefficients(32768, device)},
+    )
+    return make(t, False)
+
+
+def initial_plan(raw, prev, ends):
+    from host53 import initial_layout
+
+    n = 32768
+    expiry = ends[:n]
+    lost = np.minimum((expiry + 64) // 64, n // 64)
+    counts = (
+        np.arange(64, n + 1, 64)
+        - np.bincount(lost, minlength=n // 64 + 1).cumsum()[:-1]
+    )
+    # counts includes the first 64 rows. The other 448 producers are
+    # also present, even when some will expire within this group.
+    width = (int(counts[::8].max()) + 448 + 63) // 64 * 64
+    ix, order, undo, valid, last = initial_layout(raw[:n], prev[:n], expiry, width)
+    empty = np.empty(0, np.int64)
+    fields = (torch.empty(0), ix, torch.from_numpy(counts), order, undo, valid, last)
+    return fields, empty, empty
+
+
 def compile_tile(s, n, raw, prev, live, ends, pinned=False):
     with torch.no_grad():
+        if pinned and s == 0 and n == 32768:
+            return initial_plan(raw, prev, ends)
         j = np.arange(s, s + n)
         keys = np.concatenate((live, j))
         expiry = ends[keys]
@@ -56,16 +93,22 @@ def build(t):
     n, s = t.n, t.s
     plan = t.common.pop("compiled")
     prev = t.live[s]
-    keys = np.concatenate((prev, np.arange(s, s + n)))
-    expires = t.ends[keys]
     ix = plan[1].to(dev, non_blocking=True)
     width = ix.shape[1]
-    flat = ix.clamp_min(0).long().flatten()
-    pos = t.upload(torch.from_numpy(keys))
-    old = pos.index_select(0, flat).view(-1, width)
-    last = t.upload(torch.from_numpy(expires)).index_select(0, flat).view(-1, width)
-    last = last.masked_fill(ix < 0, -1)
-    at = pos[-n:]
+    if len(plan) == 7:
+        old = ix
+        flat = ix.flatten()
+        last = plan[6].to(dev, non_blocking=True)
+        at = torch.arange(n, device=dev, dtype=torch.int32)
+    else:
+        keys = np.concatenate((prev, np.arange(s, s + n)))
+        expires = t.ends[keys]
+        flat = ix.clamp_min(0).long().flatten()
+        pos = t.upload(torch.from_numpy(keys))
+        old = pos.index_select(0, flat).view(-1, width)
+        last = t.upload(torch.from_numpy(expires)).index_select(0, flat).view(-1, width)
+        last = last.masked_fill(ix < 0, -1)
+        at = pos[-n:]
     queries = at.view(-1, 512, 1).float()
     if getattr(t, "matrix_replay", False) == "direct":
         from kernels.ascend.train.native import launch
@@ -90,9 +133,25 @@ def build(t):
         t.layout_left = torch.exp2(
             (511 - torch.arange(n).remainder(512))[:, None] / tau
         ).to(dev)
+    bands = []
+    if len(plan) == 7 and t.length == n:
+        # Each 512-row group's union includes its 448 later producers.
+        # Crop only trailing invalid columns, before both K/V expansion and FA.
+        sizes = plan[2].numpy()[::8] + 448
+        for start in range(0, 64, 16):
+            end = start + 16
+            w = (int(sizes[start:end].max()) + 63) // 64 * 64
+            bands.append(
+                (
+                    ix[start:end, :w].contiguous(),
+                    right[start:end, :w].contiguous(),
+                    mask[start:end, :, :, :w].contiguous(),
+                )
+            )
     return SimpleNamespace(
         prev=prev,
         width=width,
+        bands=bands,
         flat=flat,
         mask=mask,
         right=right,
@@ -154,10 +213,15 @@ def compiled(enabled):
             else:
                 plan = t.plans.pop(s)
             fields, take, ids = plan
-            t.common["cs"] = fields[0].to(t.tau.device, non_blocking=True)
+            if len(fields) == 7:
+                from rotate44 import coefficients
+
+                t.common["cs"] = coefficients(t.n, t.tau.device)
+            else:
+                t.common["cs"] = fields[0].to(t.tau.device, non_blocking=True)
             t.common["compiled"] = fields
             order, undo, valid = (
-                v.to(t.tau.device, non_blocking=True) for v in fields[3:]
+                v.to(t.tau.device, non_blocking=True) for v in fields[3:6]
             )
             t.common["order"] = (order, undo, valid[:, None, None], take, ids)
 
@@ -167,6 +231,8 @@ def compiled(enabled):
             if ledger:
                 return build(t)
             if t.s == 0:
+                if getattr(t, "matrix_replay", False) == "direct" and t.n == 32768:
+                    return first_window(old, t.tau.device)
                 return old(t, False)
             if not hasattr(t, "window"):
                 t.window = old(t, False)

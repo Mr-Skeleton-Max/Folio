@@ -106,7 +106,7 @@ template <class T> __aicore__ inline GlobalTensor<T> gm(GM_ADDR ptr) {
 
 template <bool reverse>
 __aicore__ inline void transfer(GM_ADDR key, GM_ADDR value, GM_ADDR scale, GM_ADDR flat,
-                                GM_ADDR rows, uint32_t width, uint32_t limit) {
+                                GM_ADDR rows, uint32_t width, uint32_t limit, uint32_t groups = 64) {
     constexpr int B = 16, H = B * 4, W = 512 * B;
     auto k = gm<BF>(key), v = gm<BF>(value), r = gm<BF>(scale);
     auto ids = gm<int32_t>(flat);
@@ -119,7 +119,7 @@ __aicore__ inline void transfer(GM_ADDR key, GM_ADDR value, GM_ADDR scale, GM_AD
     if constexpr (reverse)
         SetAtomicAdd<float>();
     uint32_t stride = GetBlockNum() * B;
-    for (uint32_t j = GetBlockIdx() * B, turn = 0; j < 64 * width; j += stride, ++turn) {
+    for (uint32_t j = GetBlockIdx() * B, turn = 0; j < groups * width; j += stride, ++turn) {
         int slot = turn & 1;
         auto x = buf.Get<float>()[slot * 16384], w = x[W], bg = w[H];
         auto idx = bg[8 * H].ReinterpretCast<int32_t>();
@@ -174,7 +174,7 @@ __aicore__ inline void transfer(GM_ADDR key, GM_ADDR value, GM_ADDR scale, GM_AD
                 DataCopy(v[base], data[h * 128 + 64], {B, 4, 28, 0});
             }
         }
-        if (j + 2 * stride < 64 * width)
+        if (j + 2 * stride < groups * width)
             SetFlag<HardEvent::MTE3_MTE2>(slot);
     }
     PipeBarrier<PIPE_ALL>();
@@ -191,4 +191,15 @@ extern "C" __global__ __aicore__ void expand_heads(
 extern "C" __global__ __aicore__ void merge_heads(
     GM_ADDR k, GM_ADDR v, GM_ADDR scale, GM_ADDR ids, GM_ADDR rows, uint32_t width, uint32_t n) {
     head_major::transfer<true>(k, v, scale, ids, rows, width, n);
+}
+
+// Variable count of 512-query groups in one 32k sequence.
+extern "C" __global__ __aicore__ void expand_part(
+    GM_ADDR k, GM_ADDR v, GM_ADDR scale, GM_ADDR ids, GM_ADDR rows, uint32_t width, uint32_t groups) {
+    head_major::transfer<false>(k, v, scale, ids, rows, width, 32768, groups);
+}
+
+extern "C" __global__ __aicore__ void merge_part(
+    GM_ADDR k, GM_ADDR v, GM_ADDR scale, GM_ADDR ids, GM_ADDR rows, uint32_t width, uint32_t groups) {
+    head_major::transfer<true>(k, v, scale, ids, rows, width, 32768, groups);
 }
