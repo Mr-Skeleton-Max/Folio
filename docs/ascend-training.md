@@ -105,7 +105,58 @@ FOLIO_FAST_TRAIN=3 python block60/lm60.py 1 full12 reader-run fresh 2048
 
 For the simultaneous single-card runs we pinned each process to 16 separate CPU cores. The two-rank run used the combined set of 32 cores. For the earlier reader profile, copy only `probe_reader.py` into the 2d218b1 training package before running it. In the [JSONL](validation/train-910b3-reader.jsonl), `r4` identifies the three-arm crossover, `f6` the repeat and `probe` the isolated reader. The suffix `orig` identifies the older reader. The first crossover and 102 standard validation cases predate changes to the wider exploration path. The 384-step crossover and all 108 wide validation cases use the final training kernels. The parallel-run loss and gradient arrays include four warmups. The step times and communication times exclude them.
 
-### How much throughput survives at 1M?
+### Long training with a capped device cache
+
+The two-block model retains **87.0%** of its 32k training rate at 1,048,576 tokens with an 8 GiB replay cache budget. It processes 57,071 tokens/s per board at 1M, up 45.1% from the previous endpoint rerun. The 32k rate also rises, from 63,577 to 65,567 tokens/s. The 1M peak tensor allocation increases from 8.73 to 15.99 GiB. The budget covers cached history and its gradients. Activations, temporary buffers and model state occupy additional space.
+
+[Step records](validation/train-910b3-banks.jsonl) · [History allocation](../runtime/kernels/ascend/train/stream_bank.py) · [Gather and merge kernels](../runtime/kernels/ascend/train/stream_rows.cpp)
+
+| Single-card run | 32k tok/s | 1M tok/s | Retention | Mean seconds per 1M update |
+|---|---:|---:|---:|---:|
+| Card 0, 32k first | 65,937 | 56,327 | 85.4% | 18.62 |
+| Card 1, 1M first | 65,201 | 57,835 | 88.7% | 18.13 |
+| Pooled | 65,567 | 57,071 | 87.0% | 18.37 |
+
+The two 910B3s ran independent processes with disjoint CPU sets on one host. Each endpoint used a fresh process and the same input digests, labels, clipping, optimizer and warmup protocol as the previous endpoint rerun. Timing includes a complete update with one loss over all next-token targets and one optimizer step. The pooled calculation divides total tokens by summed wall time. The six timed 1M steps took 17.88–18.68 s. Each intermediate length below used card 1 in a separate sweep with one warmup and three timed steps per length.
+
+![Training throughput by sequence length and device memory at one million tokens](validation/train-910b3-banks.png)
+
+| Length | Input tok/s | Relative to 32k | Peak allocated GiB |
+|---|---:|---:|---:|
+| 32k | 65,567 | 100.0% | 3.53 |
+| 64k | 66,842 | 101.9% | 4.79 |
+| 128k | 66,230 | 101.0% | 5.98 |
+| 256k | 65,432 | 99.8% | 8.05 |
+| 512k | 62,805 | 95.8% | 10.76 |
+| 768k | 60,515 | 92.3% | 13.49 |
+| 1M | 57,071 | 87.0% | 15.99 |
+
+A fixed local window and a fixed page budget bound reader work per token. The Ledger key union grows as more token types appear. With 32k tiles, moving from one to 32 tiles also introduces prefix replay, irregular row transfers and cross-tile gradient accumulation. The new kernels gather the historical keys and values together, apply the positional factor in the same pass and merge gradients into compact producer rows. Candidate scoring runs in groups of 8,192 queries against the original history. The replay of the lower module reuses its saved selection. This preserves the cross-tile attention graph.
+
+The allocator prioritizes both modules' address codes, reader KV, reader gradients and then live state and Ledger rows. Each family that fits stays resident for the update. Remaining data uses the existing pinned-RAM path. A reader may keep values on device and accumulate gradients asynchronously on the host. At 1M the 8 GiB setting used up to 7,830 MiB for history and gradients. Longer or more diverse inputs can spill additional families to RAM. This bound applies to the device cache alone. Host memory grows with the sequence.
+
+| Budget MiB | Device history MiB | Timed 1M steps | Input tok/s | Relative to pooled 32k | Peak allocated GiB |
+|---:|---:|---:|---:|---:|---:|
+| 2,400 | 2,325 | 1 | 45,210 | 69.0% | 10.75 |
+| 4,352 | 4,309 | 3 | 52,098 | 79.5% | 12.72 |
+| 5,376 | 5,301 | 3 | 55,074 | 84.0% | 13.69 |
+| 8,192 | 7,830 | 6 | 57,071 | 87.0% | 15.99 |
+
+The smaller budgets are single-board diagnostics. The 2,400 MiB result is one timed step on card 1. The 4,352 and 5,376 MiB runs used cards 0 and 1 respectively after a same-weight check, with one optimizer warmup each. At 32k the entire input fits in a single tile and the history allocation is zero for all budgets. The device peak is the maximum allocated tensor memory after warmup. It excludes allocator reservations, the CANN runtime and host RAM.
+
+At 1M, all 8,388,608 selected positions (including empty slots) matched the deep replay reference in each of 4 same-weight checks on the first input. The largest relative L2 difference in the full parameter gradient was 0.012%. The largest absolute loss difference was 1.19e-07. The records also include shorter checks with partial and zero device history. The initial endpoint and length sweeps preceded the option to store reader values and gradients separately. Their 8 GiB budget fits both for all measured inputs.
+
+The final allocator at 1867d2d was checked again on card 1 with 8 GiB at 1M. One update after warmup took 17.735 s. This repeat is recorded separately from the crossover. The shared scoring code also passed all eight 8k resident regression cases with zero changed addresses.
+
+Run from `runtime` after the Ascend build. The last argument is the device history budget in MiB. Zero selects host storage with the new kernels. The original `deep` mode remains available.
+
+```bash
+python -m kernels.ascend.train.stream 0 folio check-bank 1024 1 8192
+python -m kernels.ascend.train.stream 0 folio bank 32 6 8192
+python -m kernels.ascend.train.stream 0 folio bank 1024 4 8192
+```
+
+### Earlier 1M replay baseline
 
 The [endpoint rerun](validation/train-910b3-retention.jsonl) uses the 32k-chunk RAM replay engine on the checkout at a11e076. The 8k resident training kernels run a different workload. Retention here divides the 1M rate by the 32k rate within each training implementation.
 
