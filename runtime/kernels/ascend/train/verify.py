@@ -96,7 +96,63 @@ def check(card, full, deep=False, count=4, explore=0, stress=False, tiled=False)
         assert abs(a - b) < 0.001 and cosine > 0.999 and rel < 0.03 and changes == 0
 
 
+def check_candidates(card):
+    """Check empty and repeated slots separately from the PG19 panel."""
+    from match53 import Match
+
+    from .address import ActiveMatch, FusedLowerRank, LowerRank
+
+    setup(card)
+    torch.manual_seed(3501)
+    codes = torch.randn(16384, 240, device="npu", requires_grad=True)
+    grad = torch.randn(1, 8192, 4, 64, device="npu")
+    base = torch.randint(0, 8192, (1, 8192, 64), device="npu").float()
+    prior = torch.randn(1, 8192, 3, device="npu")
+    gate = torch.randn(3, 3, device="npu")
+    for case in ("empty", "last", "holes", "full", "repeated", "first"):
+        ids = base.clone()
+        if case == "empty":
+            ids.fill_(-1)
+        elif case == "last":
+            ids[..., :63] = -1
+        elif case == "holes":
+            ids[..., ::2] = -1
+        elif case == "repeated":
+            ids[:] = torch.arange(8192, device="npu")[None, :, None] % 128
+        elif case == "first":
+            ids[..., 1:] = -1
+        original = Match.apply(codes, ids, True)
+        actual = ActiveMatch.apply(codes, ids)
+        g = torch.autograd.grad(original, codes, grad)[0]
+        h = torch.autograd.grad(actual, codes, grad)[0]
+        diff = float((g - h).norm()) / max(1, float(g.norm()))
+        # Only the shared table sees nondeterministic atomic addition order.
+        assert (
+            torch.equal(original, actual)
+            and torch.equal(g[8192:], h[8192:])
+            and diff < 1e-5
+        )
+        args = (original.detach() / 16, prior, gate, gate[0, 0], ids)
+        a, b = LowerRank.apply(*args)
+        c, d = FusedLowerRank.apply(*args)
+        assert torch.equal(a, c) and torch.equal(b, d)
+        print(
+            json.dumps(
+                {
+                    "case": case,
+                    "gradient_error": diff,
+                    "exact_scores": True,
+                    "exact_slots": True,
+                    "exact_confidence": True,
+                }
+            )
+        )
+
+
 if __name__ == "__main__":
+    if sys.argv[2] == "candidates":
+        check_candidates(int(sys.argv[1]))
+        sys.exit(0)
     check(
         int(sys.argv[1]),
         sys.argv[2] == "full",

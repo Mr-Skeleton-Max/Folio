@@ -87,19 +87,23 @@ class Rank(torch.autograd.Function):
         return dx, prior, rest[:9].clone().reshape(3, 3), -rest[9], None
 
 
-def _rank(dots, prior, gate, thr, ids, projection):
+def _rank(dots, prior, gate, thr, ids, projection, fused=False):
     from train44 import pick
 
     loc, s1, s2, sim = dots.unbind(2)
     sims = torch.stack((loc, 4 * s1, 4 * s2), -1)
     mix = (prior[:, :, None] + projection(sims, gate)).softmax(-1)
     loc = (mix * sims).sum(-1)
-    slots = pick(ids, 4 * loc + sim)
     arg = 18 * (sim - thr)
     logits = (48 * loc + F.softplus(arg)).masked_fill(ids < 0, -1e4)
+    lh = logits.log_softmax(-1)
+    if fused:
+        out = dots.new_empty((1, 8192, 16))
+        launch("choose64", (dots, ids, loc, lh, out), 8192)
+        return out[:, :, :4].long(), out[:, :, 4:8], out, mix, loc, lh, arg
+    slots = pick(ids, 4 * loc + sim)
     ix = slots.clamp_min(0)
     chosen = ids.gather(-1, ix).masked_fill(slots < 0, -1)
-    lh = logits.log_softmax(-1)
     conf = lh.gather(-1, ix) + 24 * (loc.gather(-1, ix) - 1)
     return chosen.long(), conf, slots, mix, loc, lh, arg
 
@@ -109,9 +113,9 @@ class LowerRank(Rank):
     # address quantizer. Preserve the original forward order in block one.
 
     @staticmethod
-    def forward(ctx, dots, prior, gate, thr, ids):
+    def forward(ctx, dots, prior, gate, thr, ids, fused=False):
         chosen, conf, slots, mix, loc, lh, arg = _rank(
-            dots, prior, gate, thr, ids, F.linear
+            dots, prior, gate, thr, ids, F.linear, fused
         )
         tape = (
             torch.cat(
@@ -122,16 +126,50 @@ class LowerRank(Rank):
             .transpose(1, 2)
             .contiguous()
         )
-        out = F.pad(slots.float(), (8, 4))
+        out = slots if fused else F.pad(slots.float(), (8, 4))
         params = F.pad(torch.cat((gate.flatten(), thr.view(1))), (0, 6))
         ctx.save_for_backward(dots, params, ids, out, tape)
         return chosen, conf
 
 
-def locate(layer, keys, history, ask, lower, q):
+class FusedLowerRank(LowerRank):
+    @staticmethod
+    def forward(ctx, dots, prior, gate, thr, ids):
+        return LowerRank.forward(ctx, dots, prior, gate, thr, ids, True)
+
+
+class ActiveMatch(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, t, i):
+        if (
+            t.shape != (16384, 240)
+            or i.shape != (1, 8192, 64)
+            or t.dtype != torch.float32
+            or i.dtype != torch.float32
+        ):
+            raise ValueError("expected the 8k U4 table and 64 FP32 slots")
+        y = t.new_empty((1, 8192, 4, 64))
+        launch("match_slots", (t, i, y), 8192, 8192)
+        ctx.save_for_backward(t, i)
+        return y
+
+    @staticmethod
+    def backward(ctx, g):
+        t, i = ctx.saved_tensors
+        dx = torch.zeros_like(t)
+        launch("match_deriv", (t, i, dx, g.contiguous()), 8192, 8192)
+        return dx, None
+
+
+def locate(layer, keys, history, ask, lower, q, *, tiled=False):
     # Exploration generates 112 or 160 slots by probing additional sign
     # buckets. Preserve every candidate and its ordinal. Pad only the last
     # similarity tile, then rank against the original, unpadded list.
+    def match(tile):
+        return (
+            ActiveMatch.apply(table, tile) if tiled else Match.apply(table, tile, True)
+        )
+
     probes = None
     if layer.explore:
         from train44 import candidates
@@ -145,10 +183,11 @@ def locate(layer, keys, history, ask, lower, q):
         for chunk in ids.split(64, -1):
             n = chunk.size(-1)
             tile = F.pad(chunk, (0, 64 - n), value=-1).contiguous()
-            parts.append(Match.apply(table, tile, True)[..., :n])
+            parts.append(match(tile)[..., :n])
         dots = torch.cat(parts, -1)
         return _rank(dots, prior, layer.sim_gate, layer.threshold, ids, Gate.apply)[:2]
-    dots = Match.apply(table, ids, True)
-    return (LowerRank if lower else Rank).apply(
-        dots, prior, layer.sim_gate, layer.threshold, ids
-    )
+    dots = match(ids)
+    args = (dots, prior, layer.sim_gate, layer.threshold, ids)
+    if lower and tiled:
+        return FusedLowerRank.apply(*args)
+    return (LowerRank if lower else Rank).apply(*args)

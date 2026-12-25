@@ -255,3 +255,44 @@ extern "C" __global__ __aicore__ void rank64(GM_ADDR dots, GM_ADDR prior, GM_ADD
     else
         routing::run<false>(dots, prior, params, ids, result, tape, dg, dp, t);
 }
+
+// The first block keeps the framework's exact 3-way projection and
+// log-softmax order. Select four distinct pages and fetch their confidence
+// here so no general scatter or gather is needed for these four slots.
+extern "C" __global__ __aicore__ void choose64(GM_ADDR dots, GM_ADDR ids, GM_ADDR loc, GM_ADDR lh,
+                                               GM_ADDR result, GM_ADDR a, GM_ADDR b, GM_ADDR c,
+                                               uint32_t t, uint32_t flags) {
+    using namespace routing;
+    auto X = tensor(dots), I = tensor(ids), L = tensor(loc), H = tensor(lh), Y = tensor(result);
+    TPipe pipe;
+    TBuf<QuePosition::VECCALC> buf;
+    pipe.InitBuffer(buf, 8 * N * 4);
+    auto sim = buf.Get<float>(), pos = sim[N], z = pos[N], logp = z[N], score = logp[N],
+         bias = score[N], out = bias[N];
+    for (int i = GetBlockIdx() * B; i < int(t); i += GetBlockNum() * B) {
+        DataCopy(sim, X[i * 256 + 192], {B, 8, 24, 0});
+        DataCopy(pos, I[i * 64], N);
+        DataCopy(z, L[i * 64], N);
+        DataCopy(logp, H[i * 64], N);
+        Duplicate(out, 0.f, B * 16);
+        PipeBarrier<PIPE_ALL>();
+        Muls(score, z, 4.f, N);
+        Adds(bias, z, -1.f, N);
+        PipeBarrier<PIPE_V>();
+        Add(score, score, sim, N);
+        Muls(bias, bias, 24.f, N);
+        PipeBarrier<PIPE_V>();
+        Add(logp, logp, bias, N);
+        PipeBarrier<PIPE_ALL>();
+        for (int j = 0; j < B; j++) {
+            best4(pos[j * 64], score[j * 64], out[j * 16]);
+            for (int k = 0; k < 4; k++) {
+                int q = (int)out.GetValue(j * 16 + 8 + k);
+                out.SetValue(j * 16 + 4 + k, logp.GetValue(j * 64 + (q < 0 ? 0 : q)));
+            }
+        }
+        PipeBarrier<PIPE_ALL>();
+        DataCopy(Y[i * 16], out, B * 16);
+        PipeBarrier<PIPE_ALL>();
+    }
+}

@@ -1,6 +1,85 @@
 # Training Folio on Ascend 910B3
 
-## 8k training with queued layers
+## 8k training with fused indexing
+
+The latest `tiled` path reaches **138,765 input tokens/s per card** on Ascend 910B3. It keeps the two-block architecture, Split Horizon coefficients, 32k vocabulary, all 8,191 next-token targets and the original training schedule. It runs on the accelerator throughout the step. The long host-replay and SSD decode paths use separate kernels.
+
+[Raw timings and checks](validation/train-910b3-index.jsonl) · [Address selection](../runtime/kernels/ascend/train/address.py) · [State statistics](../runtime/kernels/ascend/train/moments.cpp) · [Sparse matching](../runtime/kernels/ascend/train/match.cpp)
+
+### Update time
+
+Both boards ran both 8k implementations in opposite orders, using the same mixed checkpoint and one PG19 train00 row per update. Each fresh process took four warmups followed by 128 measured updates on rows 4–131. Wall time includes input transfer, gradient clearing, forward, backward, gradient clipping, fused AdamW at 1e-5 and synchronization. The pooled single-card rate divides all timed tokens by total elapsed time across both cards. Peak is the larger maximum allocated tensor memory.
+
+| Folio implementation | Card 0 tok/s | Card 1 tok/s | Pooled tok/s | Forward ms | Backward ms | Clip + update ms | Wall ms | Peak MiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Queued layers (3a1b3d1) | 127,133 | 128,095 | 127,612 | 32.13 | 29.95 | 1.85 | 64.19 | 1,744 |
+| Fused indexing | 138,097 | 139,439 | **138,765** | 29.08 | 27.90 | 1.80 | 59.04 | 1,744 |
+
+The update saves 5.16 ms and increases throughput by **8.74%**. Two 910B3s reached **263,220 tokens/s** (1.90×) over 128 synchronized steps after four warmups. Each rank processed a different 8,192-token row. Gradient synchronization and clipping took 4.09 and 4.04 ms. The final packed parameters were identical across ranks. The wall-clock comparison above uses one synchronized step at a time. The sustained training run below synchronizes at logging intervals.
+
+### Index computation
+
+- Both Ledger blocks reuse the token permutation and adjacent occurrence flags. In each 64-query tile the first row's visible keys and the next 63 positions form the union. Reusing the first mask row avoids a second visibility calculation. Individual queries retain their original causal masks.
+- The native queue submits normalization, projections and eight local taps together. The two alignment projections share one normalized input. Ascend C computes the write and alignment statistics and their gradients in FP32. The forward reductions fold 96 channels in the same order as the reference.
+- One 64-bit word identifies occupied slots per candidate tile. Empty tiles skip the dot products. Live bits drive loads and gradient writes, preserving holes and the original candidate ordinals. Vector arithmetic stops at the last occupied slot. The first block combines distinct-page selection and confidence retrieval after the original three-way projection and log-softmax. Exploration retains every 112- or 160-slot list.
+
+### Numerical checks
+
+At equal weights, 8,781,288 selected slot values agreed with the original reference across 134 Folio cases. These include all four slots for each lower query and the first 8,191 upper queries. Loss and gradient comparisons cover all active parameters. The exploration checks reuse the first 16 PG19 rows at each level.
+
+| Cases | Count | Max absolute loss difference | Min gradient cosine | Max relative gradient error |
+|---|---:|---:|---:|---:|
+| Standard | 96 | 2.58e-5 | 0.9999958 | 0.284% |
+| Exploration 1 | 16 | 2.10e-5 | 0.9999962 | 0.274% |
+| Exploration 2 | 16 | 2.72e-5 | 0.9999967 | 0.266% |
+| Constant, periodic, unique and random IDs | 6 | 1.53e-5 | 0.9999992 | 0.132% |
+
+The isolated candidate check covers empty lists, only the first or last slot, interior holes, all slots and repeated addresses. Similarities, chosen pages, confidences and query-side gradients matched exactly. The maximum relative gradient error over the table was 5.24e-7 for repeated addresses, where updates use atomic additions.
+
+A separate eight-step event probe measured 0.63 ms for candidate matching forward and 0.59 ms for its gradient, down from 1.67 and 1.44 ms in the [preceding probe](validation/train-910b3-tiled.jsonl). The entire routing forward measured 4.59 ms including matching. Features and state together took 10.31 ms. Both sparse readers together took 4.86 ms in forward and 6.52 ms in backward. These probes include instrumentation and nested intervals.
+
+### Sustained training
+
+Both Folio runs started from the same random weights (seed 3501), used the full 40,960-step learning-rate schedule and paused at update 2,048. Each consumed 16,777,216 input tokens from the first PG19 shard. The rolling token digests agreed at every logged update. The earlier queue ran on card 0 and the new code on card 1. This longer run used one placement per implementation. The shorter crossover above controls for placement.
+
+The trainer synchronizes at logging boundaries. Rates below include the initial step and exclude validation and checkpoint I/O. Each stage uses elapsed training time across the entire interval.
+
+| Updates | Candidate slots | Previous tok/s | Fused tok/s | Gain |
+|---|---:|---:|---:|---:|
+| 1–500 | 160 | 85,511 | 93,520 | +9.37% |
+| 501–1,250 | 112 | 99,262 | 105,966 | +6.75% |
+| 1,251–2,048 | 64 | 129,243 | 139,022 | +7.57% |
+| 1–2,048 | All | 104,610 | 112,749 | +7.78% |
+
+Training time fell from 160.378 s to 148.802 s. Both runs reached a process-wide peak of 4,056 MiB including the exploration phase. Validation uses the same 32 development rows at all five steps. The two trajectories can diverge as finite-precision gradient differences accumulate. These measurements cover one paired seed.
+
+| Development PPL | 100 | 500 | 1,024 | 1,250 | 2,048 |
+|---|---:|---:|---:|---:|---:|
+| Queued layers | 4429.99 | 317.14 | 177.61 | 147.22 | 110.89 |
+| Fused indexing | 4430.05 | 317.04 | 176.77 | 146.94 | 110.05 |
+
+### Run the current version
+
+After the initial Ascend build, rebuild both the queue and the device kernels when changing revisions. For the earlier arm use the training code at commit `3a1b3d1`. Each arm runs in a fresh process. The two-card command runs separately.
+
+```bash
+cd runtime
+source env.sh
+bash kernels/ascend/train/build.sh
+python -m kernels.ascend.train.bench 0 folio tiled 128
+python -m kernels.ascend.train.verify 0 candidates
+python -m kernels.ascend.train.verify 0 folio tiled 96
+python -m kernels.ascend.train.verify 0 folio tiled 6 0 stress
+python -m kernels.ascend.train.verify 0 folio tiled 16 1
+python -m kernels.ascend.train.verify 0 folio tiled 16 2
+python -m kernels.ascend.train.verify 1 full tiled 8
+torchrun --standalone --nproc-per-node=2 --module kernels.ascend.train.parallel folio tiled 128
+FOLIO_FAST_TRAIN=3 python block60/lm60.py 1 u4 pilot-index pilot
+FOLIO_FAST_TRAIN=3 python block60/lm60.py 1 u4 sustained-index fresh 2048
+```
+
+
+## Earlier 8k results at 3a1b3d1
 
 On Ascend 910B3, Folio reaches **126,216 input tokens/s on one card** and **242,290 on two cards**. The `tiled` path accelerates the two-block 8k model and the 12-layer full-attention control. The 32k–1M host-replay path still uses `deep`.
 
@@ -58,7 +137,7 @@ At identical weights, all 5,635,752 compared Folio slots matched the original re
 | Folio, stress | 6 | 1.63e-5 | 0.9999991 | 0.135% |
 | Full12 | 32 | 9.54e-7 | 0.9999938 | 0.356% |
 
-Both checkpointed language trainers completed a separate four-step pilot from random initialization, evaluated 32 development rows and saved a resume checkpoint. The Folio pilot exercised exploration levels 2, 1, 0, 0.
+Both checkpointed language trainers completed a separate four-step pilot from random initialization, evaluated two development rows and saved a resume checkpoint. The Folio pilot exercised exploration levels 2, 1, 0, 0.
 
 ### Reproduction
 

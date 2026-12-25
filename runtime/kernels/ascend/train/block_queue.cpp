@@ -145,7 +145,49 @@ struct Op {
             grad(p[3], a, w, p[4], p[5], tmp, C, C);
         }
     }
-    // Pointers 0..13 are shared by the forward and its backward.
+    // The 32-wide branch writes the reduced content projection after 7
+    // zero rows. The alignment branch produces query features and two gates.
+    using Taps = uint32_t (*)(uint32_t, aclrtStream, void *, void *, void *, uint32_t, uint32_t);
+    void front(B *p, bool align, bool back, Taps taps) {
+        // Both paths save x, gamma, FP32 inverse RMS, normalized x and BF16
+        // weights. Forward reads FP32 parameters, backward returns FP32 gradients.
+
+        int size = align ? 96 : 32;
+        B x = p[0], g = p[1], r = g + C, y = r + L * 2, w = y + N, extra = w + C * size;
+        if (!back) {
+            cast(p[2], g, C);
+            cast(p[3], w, size * C);
+            rms(x, g, y, r);
+            if (align) {
+                cast(p[4], extra, 2 * C);
+                mm(y, w, p[7], L, C, 96, false, true);
+                cast(p[7], p[5], L * 96, true);
+                mm(y, extra, p[7], L, C, 2, false, true);
+                cast(p[7], p[6], L * 2, true);
+            } else {
+                check(aclrtMemsetAsync(p[5], 448, 0, 448, s), "zero taps");
+                mm(y, w, p[5] + 224, L, C, 32, false, true);
+                check(taps(40, s, p[5], p[5], p[4], 128, 0), "taps");
+            }
+        } else {
+            if (align) {
+                B tmp = p[8], ds = tmp + N, dg = ds + N, buf = dg + N;
+                cast(p[2], dg, 96 * L);
+                grad(dg, y, w, tmp, p[6], buf, C, 96);
+                cast(p[3], dg, 2 * L);
+                grad(dg, y, extra, ds, p[7], buf, C, 2);
+                add(tmp, ds, dg);
+                drms(dg, x, g, p[4], p[5], r);
+            } else {
+                B tmp = p[6], dz = tmp + N;
+                check(taps(40, s, p[2], p[2], dz, 128, 1), "dtaps");
+                grad(dz + 224, y, w, tmp, p[5], dz + 224 + L * 32, C, 32);
+                drms(tmp, x, g, p[3], p[4], r);
+            }
+        }
+    }
+
+    // Pointers 0..13 are shared by the layer forward and backward.
     using Pack = uint32_t (*)(uint32_t, aclrtStream, void *, void *, void *, void *, void *, void *,
                               void *, void *, uint32_t, uint32_t);
     void layer(B *p, int h, int mode, bool back, Pack pack) {
@@ -199,10 +241,10 @@ struct Op {
     }
 };
 } // namespace
-extern "C" int train_block(B *args, int count, int h, int flags, Op::Pack pack) {
+extern "C" int train_block(B *args, int count, int h, int flags, void *launch) {
     try {
-        constexpr int arities[] = {6, 8, 23, 30, 23, 30, 23, 30, 10, 11};
-        if (flags < 0 || flags > 9 || !pack || count != arities[flags] || (h != 704 && h != 576))
+        constexpr int arities[] = {6, 8, 23, 30, 23, 30, 23, 30, 10, 11, 7, 8, 9, 10};
+        if (flags < 0 || flags > 13 || !launch || count != arities[flags] || (h != 704 && h != 576))
             return -1;
         std::array<B, 30> p{};
         std::copy(args, args + count, p.begin());
@@ -214,10 +256,14 @@ extern "C" int train_block(B *args, int count, int h, int flags, Op::Pack pack) 
                     Op op(s, p[count - 1]);
                     if (flags < 2)
                         op.pre(p.data(), flags & 1);
+                    else if (flags >= 10)
+                        op.front(p.data(), flags >= 12, flags & 1,
+                                 reinterpret_cast<Op::Taps>(launch));
                     else if (flags >= 8)
                         op.post(p.data(), h, flags & 1);
                     else
-                        op.layer(p.data(), h, flags / 2, flags & 1, pack);
+                        op.layer(p.data(), h, flags / 2, flags & 1,
+                                 reinterpret_cast<Op::Pack>(launch));
                     return 0;
                 } catch (const std::exception &e) {
                     fprintf(stderr, "FolioTrainLayer %s\n", e.what());

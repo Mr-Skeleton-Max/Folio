@@ -65,6 +65,9 @@ def measure(card, mode):
         )
         if mode == "tiled":
             wrap(queued, "combine", "reader_output")
+            wrap(deep, "align", "align")
+            for name in ("forward", "backward"):
+                wrap(address.ActiveMatch, name, "Match." + name, True)
             wrap(
                 queued.Layer,
                 "backward",

@@ -1,5 +1,7 @@
 """Opt-in, single-sequence 8192-token training for the published U4 and Full12."""
 
+from functools import partial
+
 import torch
 from fast53 import output
 from flash74 import Fused as FullLayout
@@ -21,7 +23,7 @@ from .projections import (
     scales,
 )
 from .reader import read
-from .state import state
+from .state import align, state
 
 
 def _validate(row, net):
@@ -54,7 +56,8 @@ def folio_objective(net, exploration_loss, tiled=False):
     from . import queued
 
     run_block = queued.block if tiled else block
-    make_layout = queued.prepare if tiled else prepare
+    state_fn = partial(state, tiled=True) if tiled else state
+    project_taps = queued.Taps.apply if tiled else None
     device = net.lower.unit.device
     window = static_layout("W", 1, T, 64, 512, True, 4, 64, device)
     window_coeff = scales(window)
@@ -71,12 +74,17 @@ def folio_objective(net, exploration_loss, tiled=False):
             skip,
             normalize=normalize,
             window_fn=taps,
-            state_fn=state,
+            state_fn=state_fn,
+            project_taps=project_taps,
         )
         mask, coeff = layout
         h = run_block(layer.net.layers[1], z, GLOBAL, coeff, mask)
-        history, ask, _ = layer.align(h, hist, layer.memory, normalize=normalize)
-        chosen, conf = locate(layer, key, history, ask, lower, q)
+        history, ask, _ = (
+            align(layer, h, hist, layer.memory)
+            if tiled
+            else layer.align(h, hist, layer.memory, normalize=normalize)
+        )
+        chosen, conf = locate(layer, key, history, ask, lower, q, tiled=tiled)
         for local in layer.net.layers[2:5]:
             h = run_block(local, h, WINDOW, window_coeff, window.mask)
         a, k, v = (
@@ -113,9 +121,12 @@ def folio_objective(net, exploration_loss, tiled=False):
         embedding = net.lower.net.embed(raw)
         embedded = embedding.bfloat16()
         value = normalize(embedding[..., :64].float()).bfloat16()
-        layout, group = make_layout(raw)
-        ledger_layout(layout)
-        shared = layout.mask, scales(layout)
+        if tiled:
+            shared, group = queued.prepare(raw)
+        else:
+            layout, group = prepare(raw)
+            ledger_layout(layout)
+            shared = layout.mask, scales(layout)
         (bridge, skip), net.lower_ids = module(
             net.lower, raw, embedded, value, shared, group
         )

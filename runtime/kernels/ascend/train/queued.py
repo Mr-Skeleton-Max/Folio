@@ -4,7 +4,6 @@ import ctypes as C
 import math
 from functools import lru_cache
 from pathlib import Path
-from types import SimpleNamespace
 
 import torch
 from horizon import pos
@@ -12,7 +11,8 @@ from stack import norm
 from torch.nn import functional as F
 
 from . import projections as pr
-from .native import kernel, launch
+from .native import _tap_kernel, kernel, launch
+from .projections import _shift
 
 L, COL, N = 8192, 256, 8192 * 256
 
@@ -36,7 +36,13 @@ def submit(flag, h, *args):
         raise ValueError("queued layers need contiguous tensors on the current NPU")
     tmp = args[0].new_empty(64 * 1024 * 1024)
     ptrs = (C.c_void_p * (len(args) + 1))(*(x.data_ptr() for x in args), tmp.data_ptr())
-    if lib()(ptrs, len(ptrs), h, flag, kernel("pack_folio")[0]):
+    if lib()(
+        ptrs,
+        len(ptrs),
+        h,
+        flag,
+        _tap_kernel() if flag >= 10 else kernel("pack_folio")[0],
+    ):
         raise RuntimeError(f"Folio layer submission failed (op {flag})")
 
 
@@ -236,39 +242,107 @@ def combine(module, x, y, cold, lower):
     return (bridge, res) if lower else bridge
 
 
-# The occurrence permutation is shared by both Ledger layers and both scans.
-# Reinterpret positive FP32 bit patterns so the device sort retains all ID bits.
+class Taps(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, g, w):
+        check(x, torch.bfloat16, 1, L, COL)
+        check(g, torch.float32, COL)
+        check(w, torch.float32, 32, COL)
+        buf = x.new_empty(COL + L * 2 + N + COL * 32)
+        out = torch.empty_like(x)
+        submit(10, 704, x, buf, g, w, out, x.new_empty((L + 7) * 32))
+        ctx.save_for_backward(x, buf)
+        return out
+
+    @staticmethod
+    def backward(ctx, dy):
+        x, buf = ctx.saved_tensors
+        dx = torch.empty_like(x)
+        dg = fp(x, COL)
+        dw = fp(x, 32, COL)
+        submit(
+            11,
+            704,
+            x,
+            buf,
+            dy.contiguous(),
+            dx,
+            dg,
+            dw,
+            x.new_empty(N + (L + 7) * 32 + COL * 32),
+        )
+        return dx, dg, dw
+
+
+class Align(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, g, w, b):
+        check(x, torch.bfloat16, 1, L, COL)
+        check(g, torch.float32, COL)
+        check(w, torch.float32, 96, COL)
+        check(b, torch.float32, 2, COL)
+        buf = x.new_empty(COL + L * 2 + N + COL * 98)
+        q = fp(x, 1, L, 96)
+        a = fp(x, 1, L, 2)
+        submit(12, 704, x, buf, g, w, b, q, a, x.new_empty(L * 96))
+        ctx.save_for_backward(x, buf)
+        return q, a
+
+    @staticmethod
+    def backward(ctx, dq, da):
+        x, buf = ctx.saved_tensors
+        dx = torch.empty_like(x)
+        dg = fp(x, COL)
+        dw = fp(x, 96, COL)
+        db = fp(x, 2, COL)
+        submit(
+            13,
+            704,
+            x,
+            buf,
+            dq.contiguous(),
+            da.contiguous(),
+            dx,
+            dg,
+            dw,
+            db,
+            x.new_empty(3 * N + COL * 96),
+        )
+        return dx, dg, dw, db
+
+
+# The occurrence permutation and adjacent equality flags are shared by
+# both blocks. Reinterpret positive FP32 bit patterns for lossless ID sorting.
 @lru_cache(2)
 def _positions(dev):
-    j = torch.arange(8192, device=dev, dtype=torch.int32)
-    return j, j.float(), j.long(), pos(8192, 4, 64, 512)[-1][None].to(dev)
+    j = torch.arange(L, device=dev, dtype=torch.int32)
+    idx = j.float()
+    qmul = pos(L, 4, 64, 512)[-1][None].to(dev)
+    return j + 536870912, idx, j + 64, qmul, _shift(dev)
 
 
 def prepare(raw):
-    t = 8192
-    dev = raw.device
-    j, idx, ids, qmul = _positions(dev)
-    keys = raw.flatten()
-    order = (keys.int() * t + (536870912 + j)).view(torch.float32).argsort()
-    sorted_tokens = keys.index_select(0, order)
+    t = L
+    fix, idx, minend, qmul, (shift, right) = _positions(raw.device)
+    order = (raw.flatten().int() * 8192 + fix).view(torch.float32).argsort()
     undo = order.float().argsort()
-    same = sorted_tokens[1:] == sorted_tokens[:-1]
-    nxt = torch.nn.functional.pad(order[1:].masked_fill(~same, t), (0, 1), value=t)
-    end = torch.maximum(nxt.index_select(0, undo), ids + 64).clamp_max(t - 1)
-    mask = raw.new_empty((16, 1, 512, t), dtype=torch.bool)
+    tok = raw.flatten().index_select(0, order)
+    same = tok[1:] == tok[:-1]
+    nxt = F.pad(order[1:].int().masked_fill(~same, t), (0, 1), value=t)
+    end = torch.maximum(nxt.index_select(0, undo), minend)
+    mask = raw.new_empty((1, 1, t, t), dtype=torch.bool)
     launch("expire8", (end.float(), idx, mask), 8192)
-    at = ids[::64, None]
-    count = ((end[None] >= at) & (ids < at + 64)).float().sum(-1)
-    scale = (
-        (count.log() / math.log(2048))
-        .clamp_min(1)
-        .view(-1, 1)
-        .expand(-1, 64)
-        .reshape(1, t, 1)
+    # At the first row of each 64-query tile, the visible set includes
+    # that query and the surviving prefix. All 63 following positions in
+    # the tile are new, so they contribute exactly 63 to its union size.
+    cnt = 8192 - mask.view(128, 64, 8192)[:, 0].float().sum(-1)
+    scale = (cnt.add(63).log() / math.log(2048)).clamp_min(1).view(-1, 1, 1)
+    left = (qmul.view(128, 64, 4) * scale).bfloat16().view(16, 512, 4, 1) * shift
+    packed = torch.cat(
+        (
+            left.flatten(),
+            scale.bfloat16().expand(-1, 64, 4).reshape(-1),
+            right.flatten(),
+        )
     )
-    return SimpleNamespace(
-        dev=dev,
-        mask=mask,
-        scale=scale.bfloat16().unsqueeze(-1),
-        left=(qmul * scale).bfloat16().unsqueeze(-1),
-    ), (sorted_tokens, order, undo)
+    return (mask, packed), (F.pad(same, (1, 0)).float()[:, None, None], order, undo)

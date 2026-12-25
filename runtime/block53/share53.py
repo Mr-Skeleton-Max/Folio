@@ -73,8 +73,11 @@ def inputs(
     normalize=F.normalize,
     window_fn=window,
     state_fn=None,
+    project_taps=None,
 ):
     def taps(z):
+        if project_taps is not None:
+            return project_taps(z, self.unit, self.reduce.weight)
         return window_fn(
             F.pad(linear(norm(z, self.unit), self.reduce), (0, 0, 7, 0)), 8
         ).flatten(2)
