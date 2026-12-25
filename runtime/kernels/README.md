@@ -1,6 +1,6 @@
 # Folio kernels
 
-[Architecture](../../docs/Folio-architecture.png) · [Paper experiments](../../docs/reproduce.md) · [Port validation](../../docs/backends.md)
+[Architecture](../../docs/Folio-architecture.png) · [Paper experiments](../../docs/reproduce.md) · [Port validation](../../docs/backends.md) · [Ascend 8k training profile](../../docs/ascend-training.md)
 
 The two-block Folio model shares the published 156-tensor state dictionary across backends. The accelerator code is grouped by operation here. The original numbered experiment directories retain compatibility links for existing loaders and build commands. Clone with symbolic links enabled.
 

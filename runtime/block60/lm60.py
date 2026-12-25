@@ -97,6 +97,11 @@ def run(card, arm, folder, action):
     if sparse:
         accelerate(net.activate())
     net.explore = 0
+    optimized = os.environ.get("FOLIO_FAST_TRAIN") == "1"
+    if optimized:
+        from kernels.ascend.train.resident import objective
+
+        fast_loss = objective(net, full=not sparse)
     opt = optimizer(net)
     dev = packed("dev.bin", meta)
     assert dev.shape == (32, 8192)
@@ -109,6 +114,8 @@ def run(card, arm, folder, action):
         source=sha(Path(__file__).read_bytes()),
         steps=total,
     )
+    if optimized:
+        signature["fast_train"] = True
     last = 0
     h = hashlib.sha256()
     if action == "resume":
@@ -158,12 +165,18 @@ def run(card, arm, folder, action):
             torch.npu.synchronize()
             tick = time.monotonic()
         opt.zero_grad(set_to_none=False)
-        if sparse:
+        if optimized:
+            z = fast_loss(raw[0])
+        elif sparse:
             z = tiled_loss(net, raw, q, raw[:, 1:])
         else:
             z = F.cross_entropy(net(raw, q)[0][0], raw[0, 1:].npu())
         z.backward()
-        grad = torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
+        grad = (
+            opt.clip_grad_norm_fused_(1.0)
+            if optimized
+            else torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
+        )
         opt.step()
         acc.append(torch.stack((z.detach(), grad.detach())))
         del z

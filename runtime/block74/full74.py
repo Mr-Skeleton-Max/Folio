@@ -41,13 +41,13 @@ class Replay(torch.autograd.Function):
         dx,*dp=torch.autograd.grad(out,(x,*ctx.layer.parameters()),dz)
         return dx,None,None,*dp
 
-def objective(net,raw,layout,replay):
+def objective(net,raw,layout,replay,head=head54.Tiled,tile=512):
     x=raw.npu()
     h=net.embed(x[None]).bfloat16()
     for layer in net.layers:
         h=Replay.apply(h,layer,layout,*layer.parameters()) if replay else layer(h,layout)
     h=norm(h[0,:-1],net.final)
-    return head54.Tiled.apply(h,net.embed.weight.bfloat16(),x[1:],512)
+    return head.apply(h,net.embed.weight.bfloat16(),x[1:],tile)
 
 def vector(net):
     return torch.cat([p.grad.flatten() for p in net.parameters()])

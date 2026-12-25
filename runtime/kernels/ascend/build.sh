@@ -6,6 +6,7 @@ gcc -O3 -fPIC -shared block33/io33.c -o block33/libio33.so
 for v in 35 44 45 46 47 53 57; do
     bash "block$v/ascend/build.sh"
 done
+bash kernels/ascend/train/build.sh
 bash block35/ascend/queue.sh
 bash block57/ascend/queue.sh
 bash block53/serve/build.sh

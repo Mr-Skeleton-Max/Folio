@@ -95,7 +95,7 @@ __aicore__ inline void sparse(GM_ADDR table, GM_ADDR recipe, GM_ADDR output,uint
     constexpr int D=256,S=16;
     TPipe pipe;
     TBuf<QuePosition::VECCALC> work;
-    pipe.InitBuffer(work,10000*4);
+    pipe.InitBuffer(work,11000*4);
     auto k=work.Get<float>(), p=k[S*D], idx=p[S*D], q=idx[16], score=q[D], result=score[S*8];
     GlobalTensor<float> x,meta,y;
     x.SetGlobalBuffer((__gm__ float*)table);
@@ -125,16 +125,16 @@ __aicore__ inline void sparse(GM_ADDR table, GM_ADDR recipe, GM_ADDR output,uint
             PipeBarrier<PIPE_ALL>();
             DataCopy(y[j*128],result,128);
         } else {
-            Duplicate(p,0.0f,S*D);
+            // Broadcast 16 rows x 8 half-head weights once instead of issuing
+            // 128 scalar reads and multiplies. Missing rows in k are zero.
+            auto bg=result[S*8];
+            Brcb(bg,score,S,{1,8});
             PipeBarrier<PIPE_V>();
-            for(int i=0;i<S;i++){
-                int a=(int)idx.GetValue(i);
-                if(a<0 || a>=(int)rows)continue;
-                for(int h=0;h<8;h++){
-                    float w=score.GetValue(i*8+h);
-                    if constexpr (MODE==1) Muls(p[i*D+h*32],k[i*D+h*32],w,32);
-                    else Muls(p[i*D+h*32],q[h*32],w,32);
-                }
+            if constexpr (MODE==1) {
+                Mul(p,k,bg,32,S*8,{1,1,0,4,4,1});
+            } else {
+                for(int h=0;h<8;h++)
+                    Mul(p[h*32],q[h*32],bg[h*8],32,S,{1,1,0,32,0,8});
             }
             PipeBarrier<PIPE_ALL>();
             if constexpr (MODE==1){

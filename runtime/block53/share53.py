@@ -39,9 +39,9 @@ def prepare(raw):
     end = torch.maximum(nxt, ids + 64).clamp_max(t - 1)
     base, qmul = base_layout(b, t, dev)
     layout = copy.copy(base)
-    layout.mask = (base.mask.view(b, t, t) | (end[:, None, :] < ids[:, None])).view_as(
-        base.mask
-    )
+    layout.mask = (
+        base.mask.view(b, t, t) | (end.int()[:, None, :] < ids.int()[:, None])
+    ).view_as(base.mask)
     if t > 2048:
         at = ids[::64, None]
         count = ((end[:, None] >= at) & (ids < at + 64)).float().sum(-1)

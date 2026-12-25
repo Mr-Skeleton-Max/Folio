@@ -21,7 +21,8 @@ def lib():
 
 class Match(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, table, ids):
+    def forward(ctx, table, ids, vector=False):
+        ctx.vector = vector
         b, n, d = ids.shape
         assert d == 64 and table.shape[1] == 240
         out = table.new_empty((b, n, 4, d))
@@ -35,15 +36,20 @@ class Match(torch.autograd.Function):
         b, n, d = ids.shape
         recipe = torch.cat((ids.unsqueeze(-2), g), -2)
         out = torch.zeros_like(table)
+        kernel = lib().aclrtlaunch_match53_grad
+        if ctx.vector:
+            from vector57 import op
+
+            kernel = op()
         launch(
-            lib().aclrtlaunch_match53_grad,
+            kernel,
             table,
             recipe,
             out,
             b * n,
             len(table) - b * n,
         )
-        return out, None
+        return (out, None, None)[: len(ctx.needs_input_grad)]
 
 
 def match(self, keys, history, ask, q):
@@ -57,14 +63,21 @@ def match(self, keys, history, ask, q):
     codes = self.quant(torch.cat((keys[..., :96], small.flatten(-2)), -1))
     k = torch.cat((codes, self.quant(history)), -1)
     a = torch.cat((codes.index_select(1, q), am), -1)
+    fast = getattr(self, "fast_gate", None) if self.training else None
     positions = (
-        ids + torch.arange(b, device=ids.device)[:, None, None] * t
-    ).masked_fill(ids < 0, -1)
+        ids
+        if fast and b == 1
+        else (ids + torch.arange(b, device=ids.device)[:, None, None] * t).masked_fill(
+            ids < 0, -1
+        )
+    )
     table = torch.cat([k.reshape(-1, 240), a.reshape(-1, 240)], 0)
-    loc, s1, s2, sim = Match.apply(table, positions.float().contiguous()).unbind(2)
+    loc, s1, s2, sim = Match.apply(
+        table, positions.float().contiguous(), fast is not None
+    ).unbind(2)
     sims = torch.stack((loc, 4 * s1, 4 * s2), -1)
     prior = F.linear(am, self.query_gate, self.mix_bias)
-    mix = (prior[:, :, None] + F.linear(sims, self.sim_gate)).softmax(-1)
+    mix = (prior[:, :, None] + (fast or F.linear)(sims, self.sim_gate)).softmax(-1)
     loc = (mix * sims).sum(-1)
     slots = pick(ids, 4 * loc.detach() + sim.detach())
     logits = (48 * loc + F.softplus(18 * (sim - self.threshold))).masked_fill(

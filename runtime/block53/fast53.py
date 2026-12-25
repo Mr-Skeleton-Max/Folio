@@ -124,7 +124,8 @@ def criterion(net, x, q, y, tile):
     w = torch.cat(
         [0.16 * F.normalize(v[:, :64].float(), dim=-1), v[:, 64:]], -1
     ).bfloat16()
-    return TokenLoss.apply(h, w, y.flatten(), tile)
+    head = getattr(net, "train_head", TokenLoss)
+    return head.apply(h, w, y.flatten(), tile)
 
 
 def optimize(net, flags):
