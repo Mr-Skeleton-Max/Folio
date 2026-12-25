@@ -65,6 +65,44 @@ def lower_forward(self, a, k, v, q, chosen, conf):
     return (y + remote).bfloat16(), remote[:, :, 0], w
 
 
+@lru_cache(4)
+def _geometry(decay, version):
+    # Decay is a model buffer. A checkpoint restore invalidates both tables.
+    hot, delta, _ = static(8192, decay.device)
+    mask = decay.new_zeros((2, 64, 128))
+    mask.masked_fill_(torch.stack((hot[1], hot[0])), float("-inf"))
+    scale = decay.index_select(0, delta).view(64, 128, 4).permute(2, 0, 1)
+    return torch.cat((scale, mask)), decay.flip(0)
+
+
+def matrix_forward(self, a, k, v, m, p):
+    geometry, reverse = _geometry(self.decay, self.decay._version)
+    aq = m.new_empty((1024, 64, 32))
+    kp = m.new_empty((1024, 128, 32))
+    vp = m.new_empty((512, 128, 64))
+    launch("hot_pack", (a, k, v, aq, kp, vp), 8192)
+    # Two 32-wide products per head, one for each Split Horizon component.
+    pair = torch.bmm(aq, kp.transpose(1, 2))
+    hot = m.new_empty((512, 64, 128))
+    launch("hot_score", (pair, geometry, hot), 512)
+    hot = hot.view(128, 4, 64, 128).transpose(1, 2).reshape(1, 8192, 4, 128)
+    idx = m.new_empty((8192, 16))
+    scores = m.new_empty((1, 8192, 16, 4))
+    launch("pages_exact", (a, k, m, p, reverse, idx, scores), 8192)
+    # Normalize local and remote entries together. The existing sparse
+    # backward consumes these same weights and the original page order.
+    w = torch.cat((hot, scores.transpose(2, 3)), -1).softmax(-1)
+    hw = w[..., :128].reshape(-1, 64, 4, 128).transpose(1, 2)
+    y = (
+        torch.bmm(hw.reshape(512, 64, 128), vp)
+        .view(128, 4, 64, 64)
+        .transpose(1, 2)
+        .reshape(1, 8192, 4, 64)
+    )
+    remote = values(v, w[..., 128:].transpose(2, 3), idx)
+    return (y + remote).bfloat16(), remote[:, :, 0], w
+
+
 class Read(torch.autograd.Function):
     @staticmethod
     def forward(ctx, a, k, v, chosen, conf, bias, offset, self, q, exact):
@@ -91,7 +129,11 @@ class Read(torch.autograd.Function):
             ),
             (0, 8),
         )
-        if exact:
+        if exact == 2:
+            if any(t.shape != (4,) for t in (bias, offset, self.scale_conf)):
+                raise ValueError("expected four heads")
+            y, head, w = matrix_forward(self, a, k, v, m, p)
+        elif exact:
             y, head, w = lower_forward(self, a, k, v, q, chosen, conf)
         else:
             w = p.new_empty((1, 8192, 4, 88))

@@ -14,7 +14,7 @@ The two-block Folio model shares the published 156-tensor state dictionary acros
 | Candidate lookup | [routing](ascend/routing) | [Sorted buckets](route.py) | [Sorted buckets](route.py) |
 | Candidate dot products and gradients | [matching](ascend/matching) | [CUDA](cuda/matching.cu) | [Metal](mps/matching.metal) |
 | Sliding window and joint reader | [window](ascend/window), [stack](ascend/stack), [prefill](ascend/reader), [decode](ascend/decode) | [CUDA forward and backward](cuda/reader.cu) | [Metal forward and backward](mps/reader.metal) |
-| On-device gradient updates | [8k LM training](ascend/train/deep.py), [mixed](../block52/train52.py) | [CUDA Graph and fused AdamW](update.py) | [AdamW](update.py) |
+| On-device gradient updates | [8k LM training](ascend/train/deep.py), [layer queue](ascend/train/queued.py), [mixed](../block52/train52.py) | [CUDA Graph and fused AdamW](update.py) | [AdamW](update.py) |
 | Dense training loss | [Ascend C](ascend/train/folio_train.cpp) | [CUDA](cuda/loss.cu) | [Metal](mps/loss.metal) |
 | Long training with host-memory replay | [engine](../block57/engine57.py), [fused updates](ascend/train/stream.py), [backward](ascend/backward), [DMA](ascend/replay) | Resident training only | Resident training only |
 | External index and KV | [SSD prefill](ascend/ssd), [Linux AIO](ascend/io) | [Stream](stream.py), Linux AIO or POSIX | [Stream](stream.py), POSIX |
@@ -119,8 +119,8 @@ From runtime with CANN loaded, run `source env.sh` and `bash build.sh ascend`. T
 
 | Purpose | Command inside runtime |
 |---|---|
-| 8k language pilot, from scratch | `FOLIO_FAST_TRAIN=2 python block60/lm60.py 0 u4 pilot-deep pilot` |
-| 8k training, mixed weights | `python -m kernels.ascend.train.bench 0 folio deep 64` |
+| 8k language pilot, from scratch | `FOLIO_FAST_TRAIN=3 python block60/lm60.py 0 u4 pilot-tiled pilot` |
+| 8k training, mixed weights | `python -m kernels.ascend.train.bench 0 folio tiled 64` |
 | Check 64k replay against the reference | `python -m kernels.ascend.train.stream 0 folio check 64 2` |
 | Fused replay at 1M | `python -m kernels.ascend.train.stream 0 folio deep 1024 4` |
 | Published SSD speed intervals, 8k to 1M | `python kernels/ascend/ssd/measure_scan.py 0 1024` |

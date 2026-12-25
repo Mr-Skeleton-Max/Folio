@@ -64,7 +64,7 @@ def run(rank, arm, mode, steps):
     rows = training_rows(2 * (steps + 4))[rank::2]
     full = arm == "full"
     net = model(full)
-    loss = objective(net, full, True, deep=mode == "deep")
+    loss = objective(net, full, True, deep=mode == "deep", tiled=mode == "tiled")
     opt = optimizer(net)
     for group in opt.param_groups:
         group["lr"] = 1e-5
@@ -119,10 +119,10 @@ if __name__ == "__main__":
     arm, mode, n = sys.argv[1:]
     if (
         arm not in ("folio", "full")
-        or mode not in ("fast", "deep")
+        or mode not in ("fast", "deep", "tiled")
         or not 1 <= int(n) <= 1020
     ):
-        raise ValueError("expected folio/full, fast/deep and 1..1020 steps")
+        raise ValueError("expected folio/full, fast/deep/tiled and 1..1020 steps")
     rank = int(os.environ["LOCAL_RANK"])
     if int(os.environ["WORLD_SIZE"]) != 2 or int(os.environ["RANK"]) != rank:
         raise ValueError("use two ranks on a single node")

@@ -19,9 +19,8 @@ from .bench import model, objective, optimizer, setup
 def measure(card, mode):
     setup(card)
     net = model(False)
-    if mode not in ("base", "fast", "deep"):
+    if mode not in ("base", "fast", "deep", "tiled"):
         raise ValueError("unknown training mode")
-    loss = objective(net, False, mode != "base", deep=mode == "deep")
     opt = optimizer(net)
     x = torch.from_numpy(
         np.fromfile("block60/data/train00.bin", dtype="<u2", count=8192 * 12).astype(
@@ -43,21 +42,39 @@ def measure(card, mode):
 
         setattr(obj, fn, staticmethod(tagged) if static else tagged)
 
-    if mode == "deep":
-        from . import address, deep, native, projections, reader
+    if mode in ("deep", "tiled"):
+        from . import address, deep, native, projections, queued, reader
 
-        wrap(deep, "prepare", "layout")
+        impl = queued if mode == "tiled" else deep
+
+        wrap(impl, "prepare", "layout")
         wrap(deep, "state", "state")
         wrap(deep, "inputs", "features+state")
         wrap(
-            deep,
+            impl,
             "block",
             lambda layer, x, kind, *_: "ledger" if kind == deep.GLOBAL else "window",
         )
         wrap(deep, "locate", "route")
-        wrap(deep, "project", "reader_projection")
+        wrap(impl, "project", "reader_projection")
         wrap(deep, "read", lambda *args: "read_lower" if args[-1] else "read_upper")
-        wrap(reader, "lower_forward", "read_lower.inner")
+        wrap(
+            reader,
+            "matrix_forward" if mode == "tiled" else "lower_forward",
+            "read_lower.inner",
+        )
+        if mode == "tiled":
+            wrap(queued, "combine", "reader_output")
+            wrap(
+                queued.Layer,
+                "backward",
+                lambda ctx, *_: (
+                    "window.backward" if ctx.mode == 1 else "ledger.backward"
+                ),
+                True,
+            )
+            for op in (queued.Pre, queued.Post):
+                wrap(op, "backward", op.__name__ + ".backward", True)
         for cls in (
             address.Encode,
             address.Rank,
@@ -70,6 +87,9 @@ def measure(card, mode):
         wrap(address.LowerRank, "forward", "LowerRank.forward", True)
     wrap(share53, "prepare", "layout")
     wrap(engine53, "contiguous_read", "read")
+    loss = objective(
+        net, False, mode != "base", deep=mode == "deep", tiled=mode == "tiled"
+    )
     wrap(net.train_head, "forward", "vocab", True)
     wrap(match53, "candidates", "bucket")
     wrap(fusion35, "compose", "scan")

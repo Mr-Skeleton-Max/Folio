@@ -1,10 +1,98 @@
 # Training Folio on Ascend 910B3
 
-The opt-in training path reaches **103,717–108,037 input tokens/s per card at 8k** across two crossovers and **40,358 at 1M**. It keeps both Folio blocks, the same Split Horizon scoring, the full vocabulary and the original candidate schedule. The 8k comparison uses the preceding optimized trainer as the baseline. The long-context comparison uses the paper's host-replay path. All four configurations in the 8k crossover use the same fast vocabulary loss and gradient clipping.
+## 8k training with queued layers
+
+On Ascend 910B3, Folio reaches **126,216 input tokens/s on one card** and **242,290 on two cards**. The `tiled` path accelerates the two-block 8k model and the 12-layer full-attention control. The 32k–1M host-replay path still uses `deep`.
+
+[Per-step timings, gradients and pilots](validation/train-910b3-tiled.jsonl) · [Layer submission](../runtime/kernels/ascend/train/block_queue.cpp) · [First sparse reader](../runtime/kernels/ascend/train/matrix_reader.cpp)
+
+### Matched crossover
+
+| Model | Path | Card 0 tok/s | Card 1 tok/s | Pooled tok/s per card | Forward ms | Backward ms | Clip + update ms | Wall ms | Peak MiB |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Folio | deep | 102,339 | 102,327 | 102,333 | 42.77 | 34.83 | 2.03 | 80.05 | 1,826 |
+| Folio | tiled | 125,652 | 126,785 | **126,216** | 32.52 | 30.15 | 1.93 | 64.90 | 1,826 |
+| Full12 | deep | 156,033 | 160,678 | 158,321 | 22.68 | 26.73 | 1.80 | 51.74 | 1,522 |
+| Full12 | tiled | 183,983 | 185,918 | **184,946** | 16.57 | 25.68 | 1.81 | 44.29 | 1,552 |
+
+Each card ran all four arms, in opposite orders. Each arm restored its released mixed checkpoint and took four warmups followed by 64 updates on PG19 train00 rows 4–67. Each update covers 8,192 input tokens and 8,191 labels, gradient clearing, input transfer, forward, backward, clipping, fused AdamW at 1e-5 and device synchronization. Disk input and checkpoint writes are outside the timer. Pooled rates use combined tokens divided by combined elapsed time. Peak is the larger maximum allocated tensor memory on the two cards. Event intervals exclude part of the host work.
+
+Folio gains 23.3% in throughput. Applying the common layer optimization to Full12 gives it a 16.8% gain. The remaining 20.61 ms gap is concentrated in forward (15.95 ms). At this length Folio reaches 68.2% of Full12 throughput.
+
+### What runs on the device
+
+- The host queues normalization, projections, Split Horizon packing, fused attention, residual updates and SwiGLU in one command per ordinary layer per direction. CANN executes multiple kernels within each command. The sparse reader uses separate input and output commands around its own attention. Both model families keep FP32 trainable weights and BF16 dense activations.
+- Ledger computes expiry once per row. An Ascend C pass writes the shared Boolean mask directly. The attention scheduler skips future tiles, retaining a 512-column forward margin for numerical stability and zero extra columns in backward. The exact mask still excludes every future key. This 8k path allocates a 64 MiB mask and processes expired entries inside scheduled tiles. The long replay implementation separately compacts live keys by query tile.
+- The lower reader packs contiguous 64-query tiles and their left neighbors for batched matrix products. A vector kernel scores four remote pages per query. Local and remote logits share one softmax. Separating confidence multiplication from bias addition preserves the rounding used by the second block's address selection. The upper reader uses the existing vector operation. Both keep the fused sparse backward.
+
+Separate event probes cover eight steps after four warmups. These intervals include dispatch gaps and instrumentation. The deep probe ran on card 1 and the tiled probe on card 0. Parent intervals include their children.
+
+| Folio forward across both blocks | deep ms | tiled ms |
+|---|---:|---:|
+| Feature construction including token state | 11.86 | 11.91 |
+| Two Ledger layers | 5.13 | 3.26 |
+| Address alignment | 3.33 | 2.63 |
+| Candidate encoding, matching and ranking | 6.14 | 6.20 |
+| Six sliding-window layers | 9.29 | 3.63 |
+| Lower sparse read | 3.84 | 2.17 |
+| Upper sparse read | 2.78 | 2.76 |
+
+The two reader backward calls take another 6.40 ms in the tiled probe. The feature path, address matching and the sparse adjoint account for much of the remaining work.
+
+### Two-card and numerical checks
+
+Each rank processed a separate PG19 row. After four warmups each run measured 96 synchronous updates, including gradient averaging, clipping and AdamW. Both ranks finished with identical packed parameters. Combined throughput divides 96 × 16,384 by the longer rank time.
+
+| Model | Combined tok/s | Scale vs one card | Sync + clip ms per rank | Peak MiB per card |
+|---|---:|---:|---:|---:|
+| Folio | 242,290 | 1.92× | 4.43 / 4.47 | 1,681 |
+| Full12 | 347,499 | 1.88× | 3.93 / 3.86 | 1,384 |
+
+At identical weights, all 5,635,752 compared Folio slots matched the original reference, including empty slots. Each case compares four slots for 8,192 lower and 8,191 upper queries. The two exploration panels reuse the first eight PG19 rows. Six stress inputs cover constant, periodic, unique and random IDs.
+
+| Comparison to reference | Cases | Max absolute loss difference | Min gradient cosine | Max relative gradient error |
+|---|---:|---:|---:|---:|
+| Folio, ordinary | 64 | 2.63e-5 | 0.9999958 | 0.285% |
+| Folio, exploration 1 | 8 | 1.24e-5 | 0.9999962 | 0.272% |
+| Folio, exploration 2 | 8 | 2.34e-5 | 0.9999964 | 0.268% |
+| Folio, stress | 6 | 1.63e-5 | 0.9999991 | 0.135% |
+| Full12 | 32 | 9.54e-7 | 0.9999938 | 0.356% |
+
+Both checkpointed language trainers completed a separate four-step pilot from random initialization, evaluated 32 development rows and saved a resume checkpoint. The Folio pilot exercised exploration levels 2, 1, 0, 0.
+
+### Reproduction
+
+Use the runtime environment and data described below. Rebuild the training library and its native queue together. Launch the two crossover jobs concurrently. Run other commands separately.
+
+```bash
+cd runtime
+source env.sh
+bash kernels/ascend/train/build.sh
+taskset -c 40-55 python -m kernels.ascend.train.bench 0 layers forward 64 &
+pid=$!
+taskset -c 56-71 python -m kernels.ascend.train.bench 1 layers reverse 64
+wait "$pid"
+python -m kernels.ascend.train.verify 0 folio tiled 64
+python -m kernels.ascend.train.verify 0 folio tiled 8 1
+python -m kernels.ascend.train.verify 0 folio tiled 8 2
+python -m kernels.ascend.train.verify 0 folio tiled 6 0 stress
+python -m kernels.ascend.train.verify 1 full tiled 32
+python -m kernels.ascend.train.parts 0 tiled
+python -m kernels.ascend.train.parts 1 deep
+for arm in folio full; do
+    taskset -c 40-71 torchrun --standalone --nproc-per-node=2 --module kernels.ascend.train.parallel "$arm" tiled 96
+done
+```
+
+The CPU ranges match the test node. Adjust them for the allocated cores. The language trainer records the source digest. Resume earlier checkpoints with their original source revision and training mode.
+
+## Earlier benchmarks with the deep path
+
+The prior `deep` training path reaches **103,717–108,037 input tokens/s per card at 8k** across two crossovers and **40,358 at 1M**. It keeps both Folio blocks, the same Split Horizon scoring, the full vocabulary and the original candidate schedule. The 8k comparison uses the preceding optimized trainer as the baseline. The long-context comparison uses the paper's host-replay path. All four configurations in the 8k crossover use the same fast vocabulary loss and gradient clipping.
 
 [Per-step records](validation/train-910b3-deep.jsonl) · [First optimization round](ascend-training-initial.md) · [Paper setup and data](reproduce.md) · [Ascend C and Python](../runtime/kernels/ascend/train)
 
-## Single-device training
+### Single-device training
 
 Both boards ran all four configurations, one in forward order and one in reverse. The pooled rate divides all timed tokens by the sum of both boards' elapsed times. It represents one card. A separate experiment below measures simultaneous two-card updates.
 
@@ -170,11 +258,11 @@ Use `fast` for the previous 8k and parallel benchmarks and `base` for the previo
 
 ### Language training
 
-Set `FOLIO_FAST_TRAIN=2` for the new path, `1` for the previous optimized version or leave it unset for the original training path. Start in a fresh directory. The optional final argument pauses after a regular checkpoint at a multiple of 1,024. The schedule still spans 40,960 updates. Omit the final argument to train to completion. Resume from the same source revision with the same mode. The trainer checks the source digest.
+Set `FOLIO_FAST_TRAIN=3` for `tiled`, `2` for `deep` or `1` for `fast`. Leave it unset for the original training path. Start in a fresh directory. The optional final argument pauses after a regular checkpoint at a multiple of 1,024. The schedule still spans 40,960 updates. Omit the final argument to train to completion. Resume from the same source revision with the same mode. The trainer checks the source digest.
 
 ```bash
-export FOLIO_FAST_TRAIN=2
-python block60/lm60.py 0 u4 pilot-deep pilot
+export FOLIO_FAST_TRAIN=3
+python block60/lm60.py 0 u4 pilot-tiled pilot
 python block60/lm60.py 0 u4 sustained fresh 1024
 python block60/lm60.py 0 u4 sustained resume 2048
 ```

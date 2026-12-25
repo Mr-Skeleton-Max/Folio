@@ -31,7 +31,10 @@ def _validate(row, net):
         raise ValueError("training requires one contiguous row of 8192 int64 token IDs")
 
 
-def full_objective(net):
+def full_objective(net, tiled=False):
+    from . import queued
+
+    run_block = queued.block if tiled else block
     layout = FullLayout(T, T)
     coeff = scales(layout)
 
@@ -40,14 +43,18 @@ def full_objective(net):
         t = row.npu()
         x = net.embed(t[None]).bfloat16()
         for layer in net.layers:
-            x = block(layer, x, GLOBAL, coeff, layout.mask, causal=True)
+            x = run_block(layer, x, GLOBAL, coeff, layout.mask, causal=True)
         h = norm(x[0, :-1], net.final)
         return Fused.apply(h, net.embed.weight.bfloat16(), t[1:], 2048)
 
     return loss
 
 
-def folio_objective(net, exploration_loss):
+def folio_objective(net, exploration_loss, tiled=False):
+    from . import queued
+
+    run_block = queued.block if tiled else block
+    make_layout = queued.prepare if tiled else prepare
     device = net.lower.unit.device
     window = static_layout("W", 1, T, 64, 512, True, 4, 64, device)
     window_coeff = scales(window)
@@ -67,14 +74,29 @@ def folio_objective(net, exploration_loss):
             state_fn=state,
         )
         mask, coeff = layout
-        h = block(layer.net.layers[1], z, GLOBAL, coeff, mask)
+        h = run_block(layer.net.layers[1], z, GLOBAL, coeff, mask)
         history, ask, _ = layer.align(h, hist, layer.memory, normalize=normalize)
         chosen, conf = locate(layer, key, history, ask, lower, q)
         for local in layer.net.layers[2:5]:
-            h = block(local, h, WINDOW, window_coeff, window.mask)
-        a, k, v = project(layer.net.layers[-1], h, READER, None)
+            h = run_block(local, h, WINDOW, window_coeff, window.mask)
+        a, k, v = (
+            queued.project(layer.net.layers[-1], h)
+            if tiled
+            else project(layer.net.layers[-1], h, READER, None)
+        )
         bank = torch.cat((value, v.flatten(2)[..., 64:]), -1)
-        y, head = read(layer, a, k.flatten(2), bank, chosen, conf, q, lower)
+        y, head = read(
+            layer,
+            a,
+            k.flatten(2),
+            bank,
+            chosen,
+            conf,
+            q,
+            2 if tiled and lower else lower,
+        )
+        if tiled:
+            return queued.combine(layer, h, y, head, lower), chosen
         return (
             layer.combine(h, y, head) if lower else output(layer, h, y, head)
         ), chosen
@@ -91,7 +113,7 @@ def folio_objective(net, exploration_loss):
         embedding = net.lower.net.embed(raw)
         embedded = embedding.bfloat16()
         value = normalize(embedding[..., :64].float()).bfloat16()
-        layout, group = prepare(raw)
+        layout, group = make_layout(raw)
         ledger_layout(layout)
         shared = layout.mask, scales(layout)
         (bridge, skip), net.lower_ids = module(

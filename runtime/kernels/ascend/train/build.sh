@@ -8,3 +8,4 @@ test -s "$lib"
 nm -D "$lib"|grep aclrtlaunch
 cp "$lib" ./libfolio_train.new
 mv ./libfolio_train.new ./libfolio_train.so
+bash block_queue.sh

@@ -12,7 +12,7 @@ from .bench import model
 from .resident import objective
 
 
-def check(card, full, deep=False, count=4, explore=0, stress=False):
+def check(card, full, deep=False, count=4, explore=0, stress=False, tiled=False):
     setup(card)
     net = model(full)
     data = np.fromfile("block60/data/train00.bin", dtype="<u2").reshape(-1, 8192)
@@ -38,7 +38,7 @@ def check(card, full, deep=False, count=4, explore=0, stress=False):
 
     def run(row, fast):
         net.zero_grad(set_to_none=True)
-        loss = objective(net, full, fast, deep=deep and fast)
+        loss = objective(net, full, fast, deep=deep and fast, tiled=tiled and fast)
         if not full:
             select = net.upper.locate35
 
@@ -53,7 +53,7 @@ def check(card, full, deep=False, count=4, explore=0, stress=False):
         finally:
             if not full:
                 net.upper.locate35 = select
-        if not full and deep and fast:
+        if not full and (deep or tiled) and fast:
             net.checked_upper = net.upper_ids
         z.backward()
         params = {
@@ -81,6 +81,7 @@ def check(card, full, deep=False, count=4, explore=0, stress=False):
                 {
                     "full": full,
                     "deep": deep,
+                    "tiled": tiled,
                     "row": i,
                     "explore": explore,
                     "stress": stress,
@@ -103,4 +104,5 @@ if __name__ == "__main__":
         int(sys.argv[4]) if len(sys.argv) > 4 else 4,
         int(sys.argv[5]) if len(sys.argv) > 5 else 0,
         len(sys.argv) > 6 and sys.argv[6] == "stress",
+        len(sys.argv) > 3 and sys.argv[3] == "tiled",
     )

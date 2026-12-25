@@ -103,11 +103,11 @@ def run(card, arm, folder, action, until=None):
         accelerate(net.activate())
     net.explore = 0
     mode = os.environ.get("FOLIO_FAST_TRAIN", "0")
-    optimized = mode in ("1", "2")
+    optimized = mode in ("1", "2", "3")
     if optimized:
         from kernels.ascend.train.resident import objective
 
-        fast_loss = objective(net, full=not sparse, deep=mode == "2")
+        fast_loss = objective(net, full=not sparse, deep=mode == "2", tiled=mode == "3")
     opt = optimizer(net)
     dev = packed("dev.bin", meta)
     assert dev.shape == (32, 8192)
@@ -121,7 +121,7 @@ def run(card, arm, folder, action, until=None):
         steps=total,
     )
     if optimized:
-        signature["fast_train"] = 2 if mode == "2" else True
+        signature["fast_train"] = int(mode) if mode != "1" else True
     last = 0
     h = hashlib.sha256()
     if action == "resume":

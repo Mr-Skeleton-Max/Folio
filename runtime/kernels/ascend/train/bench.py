@@ -51,7 +51,9 @@ def run(card, arm, mode, steps, trace, explore=0):
     full = arm == "full"
     net = model(full)
     net.explore = explore
-    loss = objective(net, full, mode != "base", deep=mode == "deep")
+    loss = objective(
+        net, full, mode != "base", deep=mode == "deep", tiled=mode == "tiled"
+    )
     opt = optimizer(net)
     rows = training_rows(steps + 5)
 
@@ -135,13 +137,20 @@ if __name__ == "__main__":
             raise ValueError("use forward or reverse for exploration")
         for probes, path in phases:
             run(int(card), "folio", path, int(n), None, probes)
-    elif arm in ("paired", "crossover"):
+    elif arm in ("paired", "crossover", "layers"):
         pairs = [
             ("folio", "base"),
             ("folio", "fast"),
             ("full", "fast"),
             ("full", "base"),
         ]
+        if arm == "layers":
+            pairs = [
+                ("folio", "deep"),
+                ("folio", "tiled"),
+                ("full", "tiled"),
+                ("full", "deep"),
+            ]
         if arm == "crossover":
             pairs = [
                 ("folio", "fast"),
@@ -156,5 +165,5 @@ if __name__ == "__main__":
         for a, m in pairs:
             run(int(card), a, m, int(n), None)
     else:
-        assert arm in ("full", "folio") and mode in ("base", "fast", "deep")
+        assert arm in ("full", "folio") and mode in ("base", "fast", "deep", "tiled")
         run(int(card), arm, mode, int(n), trace[0] if trace else None)
