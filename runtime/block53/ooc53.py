@@ -36,7 +36,8 @@ def align(tape, m, h, hist, mem):
         x = norm(h, m.unit)
         proj = linear(x, m.second).float()
         raw_gate = linear(x, m.gate).float()
-    query = mem + 0.12 * F.normalize(proj, dim=-1)
+    normalize = getattr(tape, "normalize", F.normalize)
+    query = mem + 0.12 * normalize(proj, dim=-1)
     stats = torch.stack(
         [(hist * mem).sum(-1), mem.square().sum(-1), hist.square().sum(-1)], -1
     )
@@ -48,7 +49,7 @@ def align(tape, m, h, hist, mem):
         prefix = F.pad(tape.get("align")[None], (0, 0, 41, 0))
         values = torch.cat((prefix, values), 1)
     pooled = Filter.apply(values, taps.flatten(1))[:, -tape.n :]
-    return F.normalize(pooled.reshape(1, tape.n, 2, 96), dim=-1, eps=1e-5).unbind(2)
+    return normalize(pooled.reshape(1, tape.n, 2, 96), dim=-1, eps=1e-5).unbind(2)
 
 
 def route(tape, m, keys, history, ask):
@@ -171,18 +172,35 @@ def segment(tape, net, s, reverse, last_only):
     tape.matrix_replay = getattr(net, "matrix_replay", False)
     tape.stream_rank = getattr(net, "replay_bank_bytes", None) is not None
     tape.fused_replay = getattr(net, "fused_replay", False)
+    if tape.matrix_replay == "direct":
+        # Fused unit_norm keeps the epsilon branch of the derivative on
+        # device, including on the return path through historical rows.
+        from kernels.ascend.train.native import normalize
+
+        tape.normalize = normalize
+    else:
+        tape.normalize = F.normalize
     begin(tape, s, reverse)
-    raw = tape.raw[s : s + tape.n].to(tape.tau.device, non_blocking=True)[None]
+    if tape.matrix_replay == "direct":
+        # Include the next tile's first label in the same asynchronous copy.
+        tokens = tape.upload(tape.raw[s : s + tape.n + 1])
+        raw = tokens[: tape.n][None]
+    else:
+        raw = tape.raw[s : s + tape.n].to(tape.tau.device, non_blocking=True)[None]
     tape.block = 0
     bridge, skip = block(tape, net.lower, raw)
     tape.block = 1
     h = block(tape, net.upper, raw, bridge, skip)
     if not torch.is_grad_enabled():
         return None, 0
-    target = tape.raw[s + 1 : s + tape.n + 1].to(tape.tau.device, non_blocking=True)
+    target = (
+        tokens[1:]
+        if tape.matrix_replay == "direct"
+        else tape.raw[s + 1 : s + tape.n + 1].to(tape.tau.device, non_blocking=True)
+    )
     weight = net.upper.net.embed.weight
     w = torch.cat(
-        [0.16 * F.normalize(weight[:, :64].float(), dim=-1), weight[:, 64:]], -1
+        [0.16 * tape.normalize(weight[:, :64].float(), dim=-1), weight[:, 64:]], -1
     ).bfloat16()
     if last_only and s + tape.n < tape.length:
         return h[0, 0, 0].float() * 0, 0

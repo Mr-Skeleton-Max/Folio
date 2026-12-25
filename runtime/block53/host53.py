@@ -68,7 +68,8 @@ def lifetimes(raw):
 
 
 def pages(tape):
-    op = ops().pack_pages
+    compact = getattr(tape, "direct_codes", False)
+    op = ops().pack_starts if compact else ops().pack_pages
     op.argtypes = [C.c_void_p] * 4 + [C.c_int] * 2
     op.restype = C.c_int
     z = np.ascontiguousarray(tape.routes[tape.block, tape.s], dtype=np.int64)
@@ -78,7 +79,11 @@ def pages(tape):
         and tape.offsets.flags.c_contiguous
     )
     old = np.empty(64 + tape.n * 16, np.int64)
-    out = np.empty((1, tape.n, 16), np.int64)
+    out = (
+        np.empty((1, tape.n, 4), np.int32)
+        if compact
+        else np.empty((1, tape.n, 16), np.int64)
+    )
     n = op(*(a.ctypes.data for a in (z, tape.offsets, old, out)), tape.s, tape.n)
     if n < 0:
         raise ValueError("non-causal selected page")

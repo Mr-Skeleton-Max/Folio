@@ -13,16 +13,14 @@ def boundary(t, m, raw, *rest):
         result = t.run_block(t, m, raw)
         stored = []
         for v in result:
-            buf = torch.empty(v.shape, dtype=v.dtype, pin_memory=True)
-            buf.copy_(v, non_blocking=True)
+            buf = t.checkpoint(v)
             stored.append(buf)
-            t.sent += buf.nbytes
             t.bridge_size += buf.nbytes
         t.bridges[t.s] = stored
         return result
     t.lower = (m, raw)
     cached = t.bridges.pop(t.s)
-    t.received += sum(v.nbytes for v in cached)
+    t.received += sum(v.nbytes for v in cached if v.is_cpu)
     t.leaves = tuple(
         v.to(raw.device, non_blocking=True).requires_grad_() for v in cached
     )

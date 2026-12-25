@@ -18,7 +18,40 @@ class Prefetch:
         self.stall = 0.0
         self.next = None
         self.ready = {}
+        self.windows = {}
+        self.checkpoint_bytes = 0
         self.scratch = np.full(self.length, -1, np.int32)
+
+    def checkpoint(self, x):
+        return self.host_checkpoint(x)[0]
+
+    def host_checkpoint(self, *values):
+        buffers = [torch.empty(x.shape, dtype=x.dtype, pin_memory=True) for x in values]
+        if self.s and getattr(self, "direct_codes", False):
+            # Use one FIFO for both the write and the later prefetch. The
+            # source may die on the compute stream before DMA completes.
+            self.stream.wait_stream(torch.npu.current_stream())
+            with torch.npu.stream(self.stream):
+                for buf, x in zip(buffers, values):
+                    buf.copy_(x, non_blocking=True)
+                    x.record_stream(self.stream)
+        else:
+            for buf, x in zip(buffers, values):
+                buf.copy_(x, non_blocking=True)
+        size = sum(x.nbytes for x in buffers)
+        self.sent += size
+        self.checkpoint_bytes += size
+        return buffers
+
+    def activations(self, s):
+        if not self.keep_replay:
+            yield self.bridges[s]
+            yield self.saved_attention[s, 0]
+            yield self.saved_attention[s, 1]
+        if self.windows:
+            for block in range(2):
+                for layer in range(2, 5):
+                    yield self.windows[s, block, layer]
 
     def stage(self, s):
         # No access to the mutable gradient banks. Upper addresses were
@@ -41,6 +74,11 @@ class Prefetch:
                 rows(bank, torch.from_numpy(index), buf, self.workers)
                 y = buf.to(self.tau.device, non_blocking=True)
                 result[k] = (index, y)
+            if getattr(self, "direct_codes", False):
+                # Only this tile's immutable checkpoints are prefetched.
+                for tensors in self.activations(s):
+                    for i, x in enumerate(tensors):
+                        tensors[i] = x.to(self.tau.device, non_blocking=True)
             event = self.stream.record_event()
         return s, result, (local, old), event
 
@@ -54,6 +92,12 @@ class Prefetch:
             assert tag == s
             self.next = None
             torch.npu.current_stream().wait_event(evt)
+            if getattr(self, "direct_codes", False):
+                for tensors in self.activations(s):
+                    for x in tensors:
+                        x.record_stream(torch.npu.current_stream())
+                        self.received += x.nbytes
+                        self.prefetched += x.nbytes
             self.stall += time.perf_counter() - t
 
     def get(self, key, indices=None):
@@ -87,6 +131,7 @@ class Prefetch:
         super().back(loss, scale)
         if self.s == 0:
             self.prepare.shutdown()
+            assert not self.windows
             self.stats.update(
                 prefetch_gib=self.prefetched / 2**30, stage_wait=self.stall
             )

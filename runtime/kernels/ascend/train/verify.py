@@ -251,6 +251,7 @@ def check_rank(card):
 def check_seams(card):
     """Use exact integer-valued BF16 gradients to expose any misplaced halo."""
     from variants import rows
+    from tape53 import linked_ordinal
 
     from .native import launch, window
 
@@ -281,6 +282,21 @@ def check_seams(card):
         queue = np.zeros(81920 * 49 + 16384 * 17, np.int32)
         ref = np.empty((n, 64), np.int32)
         assert rows()(wr.ctypes.data, queue.ctypes.data, ref.ctypes.data, 0, n) == 0
+        # Split at a non-page boundary to exercise the link across calls.
+        links = np.zeros(81920 + 16384 + 4 * n, np.int32)
+        actual = np.empty_like(ref)
+        for start, stop in ((0, 8193), (8193, n)):
+            assert (
+                linked_ordinal()(
+                    wr.ctypes.data,
+                    links.ctypes.data,
+                    actual[start:].ctypes.data,
+                    start,
+                    stop - start,
+                )
+                == 0
+            )
+        np.testing.assert_array_equal(actual, ref)
         b = torch.from_numpy(wr[:, :2].T.copy()).float().npu()
         q = torch.zeros(n, 8)
         q[:, :3] = torch.from_numpy(np.stack((wr[:, 0], wr[:, 2], j), -1))

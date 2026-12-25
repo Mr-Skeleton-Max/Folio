@@ -165,6 +165,7 @@ def run(card, arm, mode, k, steps, bank_mib=8192):
                 "bank_limit_mib": capacity,
                 "spill_mib": stats.get("spilled_mib", 0),
                 "bank_mib": stats.get("device_bank_mib", 0),
+                "host_checkpoint_mib": getattr(tape, "checkpoint_bytes", 0) / 2**20,
                 "host_wait_s": stats.get("wait", 0),
                 "host_merge_s": stats.get("merge", 0),
                 "host_gather_s": stats.get("gather", 0),

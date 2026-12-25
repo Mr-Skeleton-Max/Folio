@@ -52,6 +52,21 @@ class Cached(Prefetch):
         self.direct_codes = (
             getattr(self, "direct_codes", False) and left >= 2 * self.cut * 240 * 6
         )
+        # A seam feeds only the very next tile. Reserve detached values and
+        # gradients for six SWA halos, two alignment tails and three filters.
+        seam_bytes = (
+            2
+            * (self.cut // self.n)
+            * (6 * 64 * 512 * 2 + 2 * 23 * 192 * 4 + 3 * 7 * 32 * 4)
+        )
+        self.seams = None
+        if (
+            self.direct_codes
+            and left >= 2 * self.cut * (240 * 6 + 512 * 4) + seam_bytes
+        ):
+            self.seams = {}
+            self.used += seam_bytes
+            left -= seam_bytes
         self.code_dtype = torch.bfloat16 if self.direct_codes else torch.int8
         for key, cost in (
             ("code", self.cut * 240 * ((2 if self.direct_codes else 1) + 4)),
@@ -65,12 +80,48 @@ class Cached(Prefetch):
                     self.admit.add((block, key))
                     left -= cost
 
+        # The lower reader has already scored all 64 candidates during
+        # the prefix pass. Save its FP32 dot products, gate intermediates,
+        # output and parameters when they fit. No upper scores exist yet.
+        score_bytes = (
+            self.cut * (4 * 64 + 6 * 64 + 16) + 16 * (self.cut // self.n)
+        ) * 4
+        self.replay_scores = None
+        if self.direct_codes and left >= score_bytes:
+            self.replay_scores = {}
+            self.used += score_bytes
+            left -= score_bytes
+
+        # Two BF16 residuals, two Ledger outputs and the four FP32
+        # FlashAttention statistics. Keep them only after all banks fit.
+        self.keep_replay = self.direct_codes and left >= self.cut * 2560
+
+    def checkpoint(self, x):
+        if not self.keep_replay:
+            return super().checkpoint(x)
+        self.used += x.untyped_storage().nbytes()
+        if self.used > self.limit:
+            raise RuntimeError("unexpected checkpoint allocation")
+        return x.detach()
+
     @property
     def host_bytes(self):
         return super().host_bytes + self.host_adjoint_bytes
 
     def put(self, key, x, tail=False):
         tag = self.block, key
+        if tail and self.seams is not None:
+            if self.s >= self.cut:
+                return
+            slot = (*tag, self.s)
+            if self.reverse:
+                leaf = self.seams.pop(slot)
+                if leaf.grad is not None:
+                    self.outputs.append((x, leaf.grad))
+                    self.received -= leaf.grad.nbytes
+            else:
+                self.seams[slot] = x.detach().clone()
+            return
         if self.s >= self.cut or tail or tag not in self.admit:
             return super().put(key, x, tail)
         compact = key in ("state", 1)
@@ -94,9 +145,7 @@ class Cached(Prefetch):
         if compact:
             keep, start = self.active[self.s]
             if "take" not in self.common:
-                self.common["take"] = torch.from_numpy(keep).to(
-                    x.device, non_blocking=True
-                )
+                self.common["take"] = self.upload(torch.from_numpy(keep))
             x = x.index_select(0, self.common["take"])
         buf, grad = self.banks[tag]
         if self.reverse:
@@ -115,12 +164,17 @@ class Cached(Prefetch):
 
     def get(self, key, indices=None):
         tag = self.block, key
+        if indices is None and self.seams is not None:
+            leaf = self.seams[(*tag, self.s - self.n)]
+            if torch.is_grad_enabled():
+                leaf.requires_grad_()
+            return leaf
         if tag not in self.banks:
             return super().get(key, indices)
         bank, grad = self.banks[tag]
         rows = self.map[indices] if key in ("state", 1) else indices
         ids = torch.from_numpy(rows)
-        sel = ids.to(bank.device, non_blocking=True)
+        sel = self.upload(ids)
         y = bank.index_select(0, sel)
         if key == "code":
             y = y.float() if self.direct_codes else y.float() / 256
@@ -156,4 +210,5 @@ class Cached(Prefetch):
         self.pending_rows.clear()
         if self.s == 0:
             self.stats["device_bank_mib"] = self.used / 2**20
+            assert not self.replay_scores and not self.seams
             self.banks.clear()

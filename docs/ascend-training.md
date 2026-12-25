@@ -127,9 +127,93 @@ A second, single-board diagnostic kept all activations on the device. At 32k the
 
 For length scaling within the standard streaming policy, the 1M endpoint below retains 87.0% of its matched 32k baseline. As a separate comparison across implementations, 57,071 at 1M is 29.9% of the specialized 8k rate above.
 
+### Prefix replay and backward
+
+The longer endpoint test retained **79.54%** of 32k training throughput on Ascend 910B3. Two-block Folio reached **109,287 tokens/s at 1M** and **137,402 at 32k**, pooled over independent single-board runs. Peak tensor allocation at 1M was 20.49 GiB. The history budget was 11 GiB.
+
+**Matched length sweep.** The seven-length comparison repeats the shorter schedule from `7850a48`. At 1M throughput rose 29.8% with 2.87 GiB more peak device memory. The same-budget comparison below uses 8 GiB for both versions. The short sweep is sensitive to variation in the five 32k steps on each board. Board 0 ran especially slowly at 32k, raising the pooled ratio to 83.65%. We use the longer run for the headline retention.
+
+[Step records and checks](validation/train-910b3-replay.jsonl) · [History policy](../runtime/kernels/ascend/train/stream_bank.py) · [Prefetch](../runtime/block56/plan56.py) · [Routing](../runtime/kernels/ascend/train/stream_matrix.py)
+
+![Throughput and peak allocated device tensors from 32k to 1M](validation/train-910b3-replay.png)
+
+| Length | Previous (8 GiB) tok/s | New (11 GiB) tok/s | New vs 32k | Previous peak GiB | New peak GiB |
+|---|---:|---:|---:|---:|---:|
+| 32k | 127,992 | 129,514 | 100.00% | 6.59 | 6.42 |
+| 64k | 109,401 | 118,780 | 91.71% | 7.31 | 7.30 |
+| 128k | 99,207 | 116,257 | 89.76% | 8.29 | 8.73 |
+| 256k | 96,467 | 117,862 | 91.00% | 9.93 | 11.09 |
+| 512k | 92,622 | 115,272 | 89.00% | 12.79 | 15.23 |
+| 768k | 89,016 | 111,984 | 86.46% | 15.38 | 19.08 |
+| 1M | 83,492 | 108,335 | 83.65% | 17.62 | 20.49 |
+
+| Board | 32k tok/s | 1M tok/s | Retained |
+|---|---:|---:|---:|
+| 0 | 123,985 | 107,886 | 87.02% |
+| 1 | 135,560 | 108,788 | 80.25% |
+
+**Timing.** Each board trains independently. Each update covers a single causal sequence, including the next-token targets across 32,768-token tile boundaries. At 1M this gives 1,048,575 labels and one AdamW update. Timing starts before gradient clearing and ends after clipping, the optimizer step and device synchronization. We exclude step zero for each length. Board 0 runs 32k, 64k, 128k, 256k and 1M. Board 1 runs 1M, 768k, 512k and 32k. We match board, step number and input digest against the previous sweep. Each board contributes five timed updates at 32k and three per other length it runs. Rates divide total tokens by summed single-board seconds. Peaks use the largest live tensor allocation across measured steps.
+
+**Prefix.** The stream stores each 64-row sliding-window boundary and the smaller filter tails together with their gradients on the device when they fit. This lets the next tile consume those rows in stream order. Histories accessed by host workers still require a transfer barrier. Pinned buffers carry labels and layouts. Each query snapshots its two causal list heads after inserting the record at distance 66. Host workers expand those lists concurrently, preserving 48 lexical and 16 state slots, including holes at duplicates. One int32 offset per page replaces four int64 offsets in the reader map.
+
+**Reverse sweep.** The lower block's residual outputs and both Ledger attention results and softmax statistics permit separate upper and lower backward passes. A second stream stages immutable checkpoints one tile ahead when they reside in host memory. Mutable gradient histories stay on the training stream or follow the host merge dependency. The fused normalization derivative keeps small reductions on device.
+
+For each of the six sliding-window layers, the forward pass saves the BF16 attention output and the two native FP32 softmax statistics on the host. Replay reconstructs Q/K/V and invokes the fused gradient with those saved values. The 11 GiB policy at 1M also stores the lower block's FP32 candidate dot products and ranking intermediates on device on these inputs. This saves the second score computation. The backward kernels still propagate gradients through the query, the historical codes and all 64 scores. At lower budgets the engine recomputes the scores with the original selected slots.
+
+**Where the time went.** On board 0, a separate synchronized 1M probe measured the following intervals over two post-warmup steps. The probe excludes clipping and AdamW. The full 1M updates in the table above averaged 9.68 s.
+
+| Phase | Previous seconds | New seconds |
+|---|---:|---:|
+| Forward through 31 prefix tiles | 3.90 | 2.93 |
+| Last tile including backward | 0.31 | 0.29 |
+| Replay and backward through the prefix | 8.20 | 6.51 |
+
+**History budget.** The history limit controls long-lived device allocations. The model, active tile and in-flight transfers also contribute to the peak. At the same 8 GiB budget on board 1, throughput increased by 24.7%. Each budget uses the same three measured inputs per board.
+
+| Run at 1M | Tokens/s | Peak GiB | Host gradient wait ms/step |
+|---|---:|---:|---:|
+| Board 1, 8 GiB at 7850a48 | 82,846 | 17.61 | 3.21 |
+| Board 1, 6.75 GiB | 95,139 | 16.55 | 12.78 |
+| Board 1, 8 GiB | 103,292 | 17.76 | 3.14 |
+| Both boards pooled, 8.5 GiB | 104,662 | 18.14 | 0.00 |
+| Both boards pooled, 11 GiB | 108,335 | 20.49 | 0.00 |
+| Both boards pooled, 13.5 GiB | 108,586 | 22.84 | 0.00 |
+
+**Checks.** At fixed weights, the reference replay and the new engine agreed on all 9,961,472 page slots, including empty entries. The 1M comparison alone covers 8,388,608 slots. Across the checks the largest loss difference was 4.8e-07, the smallest gradient cosine was 0.9999995, and the largest relative L2 gradient error was 0.0886%. At 1M the relative error was 0.0212%. The list expansion check splits the input at row 8,193 and compares every ordinal against the original two-queue implementation.
+
+**Longer endpoint check.** To reduce the sensitivity to a few slow 32k steps, each board ran 40 measured updates at 32k and eight at 1M after one warmup per length. Board 0 ran 1M first, board 1 ran 32k first. The 11 GiB history limit delivered **109,287 / 137,402 = 79.54%**. At 1M, peak tensor allocation was 20.49 GiB. The added transfer counters recorded up to 6,944 MiB of pinned host checkpoints per update, including the sliding-window, Ledger and residual tensors. This measures checkpoint payload. Metadata, history rows and the host allocator have separate costs.
+
+| Board | 32k tok/s | 1M tok/s | Retained |
+|---|---:|---:|---:|
+| 0 | 136,478 | 108,983 | 79.85% |
+| 1 | 138,338 | 109,593 | 79.22% |
+
+**Candidate prefetch.** In a second endpoint test the worker also staged both 32k × 64 candidate lists, including the int32 to FP32 conversion, on the checkpoint stream before reverse evaluation. The original producer jobs finish before this worker consumes them. We repeated the same inputs, board order, 11 GiB budget and step counts. At 1M, peak tensor allocation was 20.51 GiB. At 128k and 1M, all selected pages matched the reference. Relative gradient error at 1M was 0.0198%. These records are labeled `staged_ids` and `staged_check`.
+
+| Board | 32k tok/s | 1M tok/s | Retained |
+|---|---:|---:|---:|
+| 0 | 136,717 | 108,286 | 79.20% |
+| 1 | 137,546 | 109,957 | 79.94% |
+| Pooled | 137,130 | 109,115 | 79.57% |
+
+The additional prefetch reduced 1M throughput by 0.16% in this comparison. The runtime retains the simpler on-demand candidate transfer.
+
+The short sweep predates the added checkpoint byte counter. The longer test includes that counter. The raw file labels the short sweep `timed`, the longer endpoint check `repeat`, the 13.5 GiB control `large`, and the smaller limits `prefetch` and `budget`. Instrumented probes, warmups and earlier optimization trials are excluded from the reported rates. The rejected sliding-window regrouping changed selected pages.
+
+```bash
+# From runtime with CANN and the released training assets installed
+source env.sh
+bash build.sh ascend
+python -m kernels.ascend.train.verify 0 seams
+python -m kernels.ascend.train.verify 0 direct
+python -m kernels.ascend.train.stream 0 folio check-direct 1024 1 11264
+python -m kernels.ascend.train.stream 0 folio direct 32 41 11264
+python -m kernels.ascend.train.stream 0 folio direct 1024 9 11264
+```
+
 ### Direct replay over continuous sequences
 
-With the same 8 GiB device history limit, `direct` raises 1M training throughput from **74,194 to 83,492 tokens/s** (+12.5%) on a single 910B3. Peak tensor allocation changes from 18.73 to 17.62 GiB. At 1M it retains 65.2% of the single-tile 32k rate and 76.3% of the two-tile 64k rate. Against the specialized 8k implementation above, it reaches 43.8%.
+At `7850a48`, with the same 8 GiB device history limit, `direct` raised 1M training throughput from **74,194 to 83,492 tokens/s** (+12.5%) on a single 910B3. Peak tensor allocation changes from 18.73 to 17.62 GiB. At 1M it retains 65.2% of the single-tile 32k rate and 76.3% of the two-tile 64k rate. Against the specialized 8k implementation above, it reaches 43.8%.
 
 [Per-step records and checks](validation/train-910b3-direct.jsonl) · [Previous run](validation/train-910b3-matrix.jsonl) · [Candidate matching](../runtime/kernels/ascend/train/match.cpp) · [Replay](../runtime/kernels/ascend/train/stream_matrix.py)
 

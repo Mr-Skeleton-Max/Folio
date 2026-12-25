@@ -56,7 +56,7 @@ class Matrix(torch.autograd.Function):
         if tape.length == ROWS:
             pos = torch.where((chosen >= 0) & (distance > 64), start + 64, -1)
         else:
-            pos = tape.remap[:, :, ::4]
+            pos = tape.remap if tape.remap.size(-1) == 4 else tape.remap[:, :, ::4]
             if not tape.s:
                 pos = torch.where(pos < 0, pos, pos + 64)
         meta = torch.cat((chosen.float(), conf, pos.float(), distance.float()), -1)
@@ -178,13 +178,16 @@ class DirectMatch(torch.autograd.Function):
     """
 
     @staticmethod
-    def forward(ctx, table, ids, bank, start):
+    def forward(ctx, table, ids, bank, start, saved=None):
         past, adj = bank
         current = table[:ROWS].bfloat16()
-        out = table.new_empty((1, ROWS, 4, 64))
+
         ctx.flag = (1 << 31) | start
         ctx.save_for_backward(table, ids, past, current)
         ctx.adj = adj
+        if saved is not None:
+            return saved
+        out = table.new_empty((1, ROWS, 4, 64))
         launch("match_slots", (table, ids, out, out, past, current), ROWS, ctx.flag)
         return out
 
@@ -198,7 +201,7 @@ class DirectMatch(torch.autograd.Function):
             ROWS,
             ctx.flag,
         )
-        return dx, None, None, None
+        return dx, None, None, None, None
 
 
 def ordinals(tape, host, ticket, block, start):
@@ -207,13 +210,13 @@ def ordinals(tape, host, ticket, block, start):
     torch.npu.set_device(tape.tau.device)
     if block not in tape.addresses:
         tape.addresses[block] = np.empty((tape.length, 3), np.int32)
-        tape.queue[block] = np.zeros(81920 * 49 + 16384 * 17, np.int32)
+        tape.queue[block] = np.zeros(81920 + 16384 + 2 * (tape.length + ROWS), np.int32)
     addr = tape.addresses[block]
-    out = np.empty((ROWS, 64), np.int32)
+    out = torch.empty((1, ROWS, 64), dtype=torch.int32, pin_memory=True)
     ticket.synchronize()
     addr[start : start + ROWS] = host.numpy()
-    if tape53.ordinal()(
-        addr.ctypes.data, tape.queue[block].ctypes.data, out.ctypes.data, start, ROWS
+    if tape53.linked_ordinal()(
+        addr.ctypes.data, tape.queue[block].ctypes.data, out.data_ptr(), start, ROWS
     ):
         raise ValueError("bad address")
     return out
@@ -240,6 +243,16 @@ def prepare(tape, m, keys, history, ask):
         job = tape.prepare.submit(ordinals, tape, host, ticket, tape.block, tape.s)
         return table, query, job, None
     return table, query, host, ticket
+
+
+class ReplayRank(StreamRank):
+    """Feed the original forward intermediates into the ordinary rank VJP."""
+
+    @staticmethod
+    def forward(ctx, dots, prior, gate, thr, ids, record):
+        _, params, out, tape = record
+        ctx.save_for_backward(dots, params, ids, out, tape)
+        return out[:, :, :4].long(), out[:, :, 4:8], out[:, :, 8:12].long()
 
 
 class FixedRank(StreamRank):
@@ -272,14 +285,12 @@ def select(tape, m, encoded):
     direct = getattr(tape, "direct_codes", False)
     if direct:
         if not tape.reverse:
-            tape.data[token] = buf.result()
+            if tape.s < tape.cut:
+                tape.data[token] = buf
             if tape.block and tape.s < tape.cut:
                 return None, None
-        ids = (
-            torch.from_numpy(tape.data[token])
-            .to(query.device, non_blocking=True)
-            .float()[None]
-        )
+        job = tape.data.pop(token) if tape.reverse else buf
+        ids = job.result().to(query.device, non_blocking=True).float()
     elif tape.length == ROWS:
         ids = local = buf
     else:
@@ -290,22 +301,41 @@ def select(tape, m, encoded):
             return None, None
         if len(old):
             table = torch.cat((table[:ROWS], tape.get("code", old), table[ROWS:]))
-    if tape.length > ROWS and tape.reverse and token in tape.slots:
-        fixed = (
-            torch.from_numpy(tape.slots[token])
-            .to(query.device, non_blocking=True)
-            .long()
-        )
+    capture = (
+        direct
+        and tape.s < tape.cut
+        and not tape.block
+        and tape.replay_scores is not None
+    )
+    cached = tape.replay_scores.pop(tape.s) if capture and tape.reverse else None
+    if cached is None and tape.length > ROWS and tape.reverse and token in tape.slots:
+        fixed = tape.upload(torch.from_numpy(tape.slots[token])).long()
     dots = (
-        DirectMatch.apply(table, ids, tape.banks[tape.block, "code"], tape.s)
+        DirectMatch.apply(
+            table,
+            ids,
+            tape.banks[tape.block, "code"],
+            tape.s,
+            cached[0] if cached is not None else None,
+        )
         if direct
         else ActiveMatch.apply(table, local)
     )
     prior = F.linear(query, m.query_gate, m.mix_bias)
-    rank = FixedRank if direct and fixed is not None else StreamRank
-    chosen, conf, slots = rank.apply(
-        dots, prior, m.sim_gate, m.threshold, ids.float(), fixed
-    )
+    if capture and not tape.reverse:
+        from .address import FusedLowerRank
+
+        store = tape.replay_scores[tape.s] = []
+        chosen, conf, slots = FusedLowerRank.forward(
+            None, dots, prior, m.sim_gate, m.threshold, ids, True, record=store
+        )
+    else:
+        rank = FixedRank if direct and fixed is not None else StreamRank
+        if cached is not None:
+            rank, fixed = ReplayRank, cached
+        chosen, conf, slots = rank.apply(
+            dots, prior, m.sim_gate, m.threshold, ids.float(), fixed
+        )
     if direct:
         record = None
         if token not in tape.routes:
@@ -359,18 +389,37 @@ def attention(layer, x, layout):
         if len(g.prev):
             kv = torch.cat((tape.get(i, g.prev if i == 1 else None), kv))
         kk, vv = Collect.apply(kv, g.flat, g.width, g.right)
-        y = torch_npu.npu_fusion_attention(
-            qq,
-            kk,
-            vv,
-            4,
-            "BSH",
-            atten_mask=g.mask,
-            scale=0.125,
-            keep_prob=1.0,
-            sparse_mode=1,
-            inner_precise=1,
-        )[0]
+        save = i != 1 and getattr(tape, "direct_codes", False) and tape.s < tape.cut
+        tag = tape.s, tape.block, i
+        if save and tape.reverse:
+            from reuse56 import Saved
+
+            entries = tape.windows.pop(tag)
+            tape.received += sum(x.nbytes for x in entries if x.is_cpu)
+            y = Saved.apply(
+                qq,
+                kk,
+                vv,
+                g.mask,
+                *(x.to(qq.device, non_blocking=True) for x in entries),
+            )
+        else:
+            y, mx, den = torch_npu.npu_fusion_attention(
+                qq,
+                kk,
+                vv,
+                4,
+                "BSH",
+                atten_mask=g.mask,
+                scale=0.125,
+                keep_prob=1.0,
+                sparse_mode=1,
+                inner_precise=1,
+            )[:3]
+            if save:
+                # The fused gradient needs the attention output, maximum and
+                # denominator. Rebuild Q/K/V with the original halo on replay.
+                tape.windows[tag] = tape.host_checkpoint(y, mx, den)
     if tape.matrix_replay == "direct":
         return queued.Post.apply(
             x,

@@ -99,7 +99,10 @@ def train(net, x, c, policy, tail_only=False):
         with torch.no_grad():
             for s in range(0, first, c):
                 segment(tape, net, s, False, tail_only)
-                torch.npu.current_stream().synchronize()
+                # The next tile can read device banks on the same stream.
+                # Host history requires completed D2H writes before CPU indexing.
+                if not getattr(tape, "seams", None) or tape.states:
+                    torch.npu.current_stream().synchronize()
     else:
         tape = CompactGraph(x, c, False)
         tape.offsets = np.full(len(x), -1, np.int32)

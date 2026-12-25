@@ -182,7 +182,9 @@ class LowerRank(Rank):
 
 class FusedLowerRank(LowerRank):
     @staticmethod
-    def forward(ctx, dots, prior, gate, thr, ids, return_slots=False, fixed=None):
+    def forward(
+        ctx, dots, prior, gate, thr, ids, return_slots=False, fixed=None, record=None
+    ):
         n = dots.shape[1]
         if (
             n not in (8192, 32768)
@@ -221,7 +223,10 @@ class FusedLowerRank(LowerRank):
                 tape[start // 16 : start // 16 + 512],
                 workspace,
             )
-        ctx.save_for_backward(dots, params, ids, out, tape)
+        if record is not None:
+            record.extend((dots, params, out, tape))
+        else:
+            ctx.save_for_backward(dots, params, ids, out, tape)
         if return_slots:
             return out[:, :, :4].long(), out[:, :, 4:8], out[:, :, 8:12].long()
         return out[:, :, :4].long(), out[:, :, 4:8]

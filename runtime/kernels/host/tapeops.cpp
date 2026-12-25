@@ -107,3 +107,38 @@ extern "C" int pack_pages(const int64_t* selected,int* offsets,int64_t* prior,in
     for(int i=0;i<size;i++)offsets[prior[64+i]]=-1;
     return start?64+size:0;
 }
+
+// Matrix readers consume one start per page. Older pages are disjoint
+// from the 64-row halo and aligned, so all four slots are contiguous.
+extern "C" int pack_starts(const int64_t *selected, int *offsets, int64_t *prior,
+                           int32_t *out, int start, int n) {
+    if ((start & 3) || (start && start < 64))
+        return -1;
+    int size = 0;
+    if (start)
+        for (int i = 0; i < 64; ++i)
+            prior[size++] = start - 64 + i;
+    for (int i = 0; i < 4 * n; ++i) {
+        const int p = selected[i];
+        const int end = start + i / 4 - 64;
+        if (p >= 0 && p >= end - 1)
+            return -1;
+        const int first = (p + 1) & ~3;
+        if (p < 0 || first >= end)
+            out[i] = -1;
+        else if (!start || first >= start - 64)
+            out[i] = first - start + (start ? 64 : 0);
+        else {
+            int &slot = offsets[first];
+            if (slot < 0) {
+                slot = n + size;
+                for (int j = 0; j < 4; ++j)
+                    prior[size++] = first + j;
+            }
+            out[i] = slot;
+        }
+    }
+    for (int i = 64; i < size; i += 4)
+        offsets[prior[i]] = -1;
+    return size;
+}

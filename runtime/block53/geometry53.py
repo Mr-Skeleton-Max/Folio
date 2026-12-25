@@ -160,7 +160,7 @@ def scan(tape, first, hist):
     if len(take):
         init = init.index_copy(
             0,
-            torch.from_numpy(take).to(tape.tau.device, non_blocking=True),
+            tape.upload(torch.from_numpy(take)),
             tape.get("state", oldids),
         )
 
@@ -183,7 +183,7 @@ def scan(tape, first, hist):
     if matrix:
         if s + n < tape.length:
             tape.put("state", _Order.apply(torch.cat((mout, tout), 1), undo, order))
-        return F.normalize(
+        return tape.normalize(
             _Order.apply(trace[:, 0], undo, order)[None], dim=-1, eps=1e-5
         )
     tape.put("state", torch.cat((mout, tout), 1).index_select(0, undo))

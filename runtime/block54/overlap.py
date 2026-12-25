@@ -137,7 +137,7 @@ def finish_block(tape, m, h, raw, keys, history, ask, embedding=None):
         k = Rotate.apply(norm(k, layer.k), cs).flatten(2)
     if embedding is None:
         embedding = m.net.embed(raw)
-    val = F.normalize(embedding[..., :64].float(), dim=-1).bfloat16()
+    val = tape.normalize(embedding[..., :64].float(), dim=-1).bfloat16()
     v = torch.cat((val, v.flatten(2)[..., 64:]), -1)
     kv = torch.cat((k, v), -1)[0]
     tape.put("read", kv)
@@ -169,7 +169,7 @@ def finish_block(tape, m, h, raw, keys, history, ask, embedding=None):
     if s:
         before = tape.get("read", old)
         kv = torch.cat((before[:64], kv, before[64:]))
-    tape.remap = torch.from_numpy(cold).to(h.device, non_blocking=True)
+    tape.remap = tape.upload(torch.from_numpy(cold))
     if matrix:
         return stream_matrix.read(m, h, a, kv, chosen, conf, tape)
     q = torch.arange(s, s + n, device=h.device)
@@ -181,9 +181,13 @@ def block(tape, m, raw, bridge=None, skip=None):
     embedding = m.net.embed(raw)
     x = embedding.bfloat16()
     lex = taps(tape, m, x, "lex")
-    keys = m.local_keys(lex)
+    keys = (
+        m.local_keys(lex, normalize=tape.normalize)
+        if tape.matrix_replay == "direct"
+        else m.local_keys(lex)
+    )
     phrase = lex if bridge is None else taps(tape, m, bridge, "bridge")
-    hist = F.normalize(
+    hist = tape.normalize(
         linear(F.pad(phrase[:, :, :224], (0, 32)), m.write).float(), dim=-1
     )
     first = m.net.layers[0]

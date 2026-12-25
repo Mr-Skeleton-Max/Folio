@@ -15,6 +15,15 @@ def ordinal():
     return f
 
 
+@lru_cache(None)
+def linked_ordinal():
+    lib = C.CDLL(str(Path(__file__).with_name("libordinal.so")))
+    f = lib.linked_ordinal
+    f.argtypes = [C.c_void_p] * 3 + [C.c_int] * 2
+    f.restype = C.c_int
+    return f
+
+
 class Tape:
     def __init__(self, raw, chunk):
         assert raw.ndim == 1 and len(raw) % chunk == 0 and chunk % 512 == 0
@@ -46,6 +55,12 @@ class Tape:
             full = np.concatenate((alive, np.arange(s, s + chunk)))
             alive = full[self.ends[full] >= s + chunk]
         self.tcp = 0
+
+    def upload(self, x):
+        """Pageable host transfers can drain the NPU queue even with non_blocking."""
+        if getattr(self, "matrix_replay", False) == "direct":
+            x = x.pin_memory()
+        return x.to(self.tau.device, non_blocking=True)
 
     def begin(self, s, reverse):
         self.s = s

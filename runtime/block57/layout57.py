@@ -11,7 +11,7 @@ import mask55, ooc53
 from rotate44 import pack
 
 
-def compile_tile(s, n, raw, prev, live, ends):
+def compile_tile(s, n, raw, prev, live, ends, pinned=False):
     with torch.no_grad():
         j = np.arange(s, s + n)
         keys = np.concatenate((live, j))
@@ -46,6 +46,8 @@ def compile_tile(s, n, raw, prev, live, ends):
             torch.from_numpy(undo),
             torch.from_numpy(valid),
         )
+        if pinned:
+            fields = tuple(v.pin_memory() for v in fields)
         return fields, take, prior[take]
 
 
@@ -59,14 +61,9 @@ def build(t):
     ix = plan[1].to(dev, non_blocking=True)
     width = ix.shape[1]
     flat = ix.clamp_min(0).long().flatten()
-    pos = torch.from_numpy(keys).to(dev, non_blocking=True)
+    pos = t.upload(torch.from_numpy(keys))
     old = pos.index_select(0, flat).view(-1, width)
-    last = (
-        torch.from_numpy(expires)
-        .to(dev, non_blocking=True)
-        .index_select(0, flat)
-        .view(-1, width)
-    )
+    last = t.upload(torch.from_numpy(expires)).index_select(0, flat).view(-1, width)
     last = last.masked_fill(ix < 0, -1)
     at = pos[-n:]
     queries = at.view(-1, 512, 1).float()
@@ -84,7 +81,7 @@ def build(t):
         (old - at[511::512, None]).clamp_max(0).float()[..., None] / t.tau
     ).bfloat16()[..., None]
     scale = (
-        (plan[2].float().to(dev, non_blocking=True).log() / math.log(2048))
+        (t.upload(plan[2].float()).log() / math.log(2048))
         .clamp_min(1)
         .repeat_interleave(64)[:, None]
     )
@@ -127,7 +124,14 @@ def compiled(enabled):
             if not reverse and s + t.n < (t.length if matrix else cut):
                 start = s + t.n
                 pending[start] = pool.submit(
-                    compile_tile, start, t.n, t.raw, t.prev, t.live[start], t.ends
+                    compile_tile,
+                    start,
+                    t.n,
+                    t.raw,
+                    t.prev,
+                    t.live[start],
+                    t.ends,
+                    matrix == "direct",
                 )
             if s >= cut and not matrix:
                 return orig(t, s, reverse)
@@ -137,7 +141,9 @@ def compiled(enabled):
                 plan = (
                     pending.pop(s).result()
                     if s in pending
-                    else compile_tile(s, t.n, t.raw, t.prev, t.live[s], t.ends)
+                    else compile_tile(
+                        s, t.n, t.raw, t.prev, t.live[s], t.ends, matrix == "direct"
+                    )
                 )
                 t.plan_wait += time.perf_counter() - stamp
                 if s < cut:

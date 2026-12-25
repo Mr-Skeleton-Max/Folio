@@ -58,7 +58,7 @@ class Reuse(History):
                 from late56 import Late
 
             data = t.saved_attention.pop((t.s, t.block))
-            t.received += sum(x.nbytes for x in data)
+            t.received += sum(x.nbytes for x in data if x.is_cpu)
             return Late.apply(
                 qq,
                 kv,
@@ -82,7 +82,7 @@ class Reuse(History):
             y = Saved.apply(
                 qq, kk, vv, g.mask, *(x.to(qq.device, non_blocking=True) for x in data)
             )
-            t.received += sum(x.nbytes for x in data)
+            t.received += sum(x.nbytes for x in data if x.is_cpu)
         else:
             if not hasattr(t, "saved_attention"):
                 t.saved_attention = {}
@@ -101,10 +101,8 @@ class Reuse(History):
             )[:3]
             data = []
             for src in (y, mx, den):
-                dest = torch.empty(src.shape, dtype=src.dtype, pin_memory=True)
-                dest.copy_(src, non_blocking=True)
+                dest = t.checkpoint(src)
                 t.saved_size += dest.nbytes
-                t.sent += dest.nbytes
                 data.append(dest)
             t.saved_attention[tag] = data
         return y
