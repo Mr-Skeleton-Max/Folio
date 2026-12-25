@@ -105,6 +105,29 @@ FOLIO_FAST_TRAIN=3 python block60/lm60.py 1 full12 reader-run fresh 2048
 
 For the simultaneous single-card runs we pinned each process to 16 separate CPU cores. The two-rank run used the combined set of 32 cores. For the earlier reader profile, copy only `probe_reader.py` into the 2d218b1 training package before running it. In the [JSONL](validation/train-910b3-reader.jsonl), `r4` identifies the three-arm crossover, `f6` the repeat and `probe` the isolated reader. The suffix `orig` identifies the older reader. The first crossover and 102 standard validation cases predate changes to the wider exploration path. The 384-step crossover and all 108 wide validation cases use the final training kernels. The parallel-run loss and gradient arrays include four warmups. The step times and communication times exclude them.
 
+### How much throughput survives at 1M?
+
+The [endpoint rerun](validation/train-910b3-retention.jsonl) uses the 32k-chunk RAM replay engine on the checkout at a11e076. The 8k resident training kernels run a different workload. Retention here divides the 1M rate by the 32k rate within each training implementation.
+
+| Training run | 32k tok/s | 1M tok/s | Retention |
+|---|---:|---:|---:|
+| [Paper](../paper/sections/train.tex) | 43,918 | 33,655 | 76.6% |
+| Earlier deep replay sweep | 56,720 | 40,358 | 71.2% |
+| Endpoint rerun, card 0 | 62,887 | 38,566 | 61.3% |
+| Endpoint rerun, card 1 | 64,283 | 40,121 | 62.4% |
+| Endpoint rerun, pooled single-card rate | 63,577 | 39,328 | 61.9% |
+
+Two separate jobs shared one host with disjoint CPU sets. Card 0 ran 32k then 1M and card 1 reversed the order. Each fresh process took one warmup, followed by five measured steps at 32k or three at 1M. The per-step input digests matched the earlier deep sweep. The earlier 1M sweep used one board. These are separate runs with different host loads. The pooled rate divides total timed input tokens by the sum of the elapsed times. With 32k fixed at 63,577 tokens/s, 75% retention requires 47,683 tokens/s at 1M, or 4.67 seconds less per update.
+
+In the layout records, `live` counts visible Ledger keys per query using the original expiry rule. Each group of 512 queries shares a key union. The actual layout pads all 64 groups per chunk to their largest union rounded up to a multiple of 64. Mean live keys grew from 2,812 to 11,604 and padded width grew from 5,043 to 12,348. Independent 64-column rounding per group would reduce the 1M width to 12,143. This is a layout calculation only. The first 31 chunks at 1M also require replay during backward.
+
+Run the following in separate processes on each board, reversing the order on the second board.
+
+```bash
+python -m kernels.ascend.train.stream 0 folio deep 32 6
+python -m kernels.ascend.train.stream 0 folio deep 1024 4
+```
+
 ## Earlier 8k training with fused indexing (2d218b1)
 
 The `tiled` path at 2d218b1 reached **138,765 input tokens/s per card** on Ascend 910B3. It keeps the two-block architecture, Split Horizon coefficients, 32k vocabulary, all 8,191 next-token targets and the original training schedule. It runs on the accelerator throughout the step. The long host-replay and SSD decode paths use separate kernels.
