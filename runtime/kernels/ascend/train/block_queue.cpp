@@ -1,3 +1,17 @@
+#include <aclnnop/aclnn_softplus.h>
+#include <aclnnop/aclnn_logsoftmax.h>
+#include <aclnnop/aclnn_permute.h>
+#include <aclnnop/aclnn_exp.h>
+#include <aclnnop/aclnn_silu.h>
+#include <aclnnop/aclnn_silu_backward.h>
+#include <aclnnop/aclnn_sigmoid.h>
+#include <aclnnop/aclnn_sigmoid_backward.h>
+#include <aclnnop/aclnn_reduce_sum.h>
+#include <aclnnop/aclnn_addmm.h>
+#include <aclnnop/aclnn_mul.h>
+#include <aclnnop/aclnn_index_select.h>
+#include <aclnnop/aclnn_softmax.h>
+#include <aclnnop/aclnn_batch_matmul.h>
 #include <aclnnop/aclnn_flash_attention_score.h>
 #include <aclnnop/aclnn_flash_attention_score_grad.h>
 #include <torch_npu/csrc/framework/OpCommand.h>
@@ -42,6 +56,13 @@ struct Desc {
                             dims.size(), addr);
         if (!p)
             throw std::runtime_error("shape");
+    }
+    Desc(float *addr, int g, int m, int n, bool tr) {
+        int64_t dims[] = {g, m, n}, strides[] = {m * n, tr ? 1 : n, tr ? m : 1},
+                store[] = {g, tr ? n : m, tr ? m : n};
+        p = aclCreateTensor(dims, 3, ACL_FLOAT, strides, 0, ACL_FORMAT_ND, store, 3, addr);
+        if (!p)
+            throw std::runtime_error("batch descriptor");
     }
     ~Desc() {
         aclDestroyTensor(p);
@@ -190,6 +211,307 @@ struct Op {
     // Pointers 0..13 are shared by the layer forward and backward.
     using Pack = uint32_t (*)(uint32_t, aclrtStream, void *, void *, void *, void *, void *, void *,
                               void *, void *, uint32_t, uint32_t);
+    void bmm(float *a, float *b, float *out, int g, int m, int k, int n, bool ta = false,
+             bool tb = false) {
+        Desc x(a, g, m, k, ta), y(b, g, k, n, tb), z(out, g, m, n, false);
+        submit("bmm", aclnnBatchMatMulGetWorkspaceSize, aclnnBatchMatMul, x.p, y.p, z.p, int8_t(0));
+    }
+    // Tape layout in FP32 head elements: Q, double-width K and V, local
+    // probabilities, page probabilities, unrounded Y. The output gradient
+    // of the direct head is included in both page values and normalization.
+    void reader(B *p, bool back, const Pack *fn) {
+        auto a = p[0], k = p[1], v = p[2], meta = p[3], par = p[4], geom = p[5];
+        float *q = (float *)p[6], *keys = q + N, *vals = keys + 2 * N, *hot = vals + 2 * N,
+              *cold = hot + 2 * N, *y = cold + N / 4;
+        float *tmp = (float *)p[7];
+        if (!back) {
+            auto out = p[8], head = p[9];
+            float *pair = tmp, *logits = pair + 4 * N, *w = tmp, *z = logits;
+            check(fn[0](40, s, a, k, v, q, keys, vals, a, a, L, 0), "pack");
+            bmm(q, keys, pair, 1024, 64, 32, 128, false, true);
+            check(fn[1](40, s, pair, geom, logits, a, a, a, a, a, 512, 0), "score");
+            check(fn[2](40, s, a, k, meta, par, logits, a, a, a, L, 0), "qk");
+            Desc src(logits, {512, 64, 144}, ACL_FLOAT), dst(w, {512, 64, 144}, ACL_FLOAT);
+            submit("softmax", aclnnSoftmaxGetWorkspaceSize, aclnnSoftmax, src.p, int64_t(-1),
+                   dst.p);
+            check(fn[3](40, s, w, hot, a, a, a, a, a, a, L, 0), "split");
+            bmm(hot, vals, z, 512, 64, 128, 64);
+            check(fn[4](40, s, v, meta, w, z, y, head, out, cold, L, 0), "pool");
+        } else {
+            auto head = p[8], dy = p[9], dh = p[10], result = p[11], remote = p[12];
+            float *gy = tmp, *g = tmp + N, *delta = g + N, *dw = delta + 4 * L, *dv = dw + 2 * N,
+                  *ds = dv + 2 * N;
+            float *dq = gy, *dk = dw;
+            check(fn[0](40, s, dy, dh, y, head, gy, g, delta, a, L, 0), "prep");
+            bmm(gy, vals, dw, 512, 64, 64, 128, false, true);
+            bmm(hot, gy, dv, 512, 128, 64, 64, true);
+            check(fn[1](40, s, hot, dw, delta, geom, ds, a, a, a, L, 0), "ds");
+            bmm(ds, keys, dq, 1024, 64, 128, 32);
+            bmm(ds, q, dk, 1024, 128, 64, 32, true);
+            check(fn[2](40, s, a, k, v, meta, par, cold, g, remote, L, 0), "far");
+            check(fn[3](40, s, dq, dk, dv, remote, result, a, a, a, L, 0), "merge");
+        }
+    }
+
+    using F = float *;
+    void gather(F x, B ids, F y) {
+        Desc a(x, {L, 96}, ACL_FLOAT), b(ids, {L}, ACL_INT64), c(y, {L, 96}, ACL_FLOAT);
+        submit("permute", aclnnIndexSelectGetWorkspaceSize, aclnnIndexSelect, a.p, int64_t(0), b.p,
+               c.p);
+    }
+    void project(F x, F w, F y, int m, int k, int n, bool ta = false, bool tb = false,
+                 F bias = nullptr) {
+        Desc a((void *)x, m, k, ta, ACL_FLOAT), b((void *)w, k, n, tb, ACL_FLOAT),
+            out((void *)y, m, n, false, ACL_FLOAT);
+        if (!bias)
+            submit("mm32", aclnnMmGetWorkspaceSize, aclnnMm, a.p, b.p, out.p, int8_t(0));
+        else {
+            Desc c(bias, {n}, ACL_FLOAT);
+            submit("judge", aclnnAddmmGetWorkspaceSize, aclnnAddmm, c.p, a.p, b.p, one, one, out.p,
+                   int8_t(0));
+        }
+    }
+    void binary(F x, F z, F y, int n, bool multiply = false) {
+        Desc a(x, {n}, ACL_FLOAT), b(z, {n}, ACL_FLOAT), c(y, {n}, ACL_FLOAT);
+        if (multiply)
+            submit("product", aclnnMulGetWorkspaceSize, aclnnMul, a.p, b.p, c.p);
+        else
+            submit("plus", aclnnAddGetWorkspaceSize, aclnnAdd, a.p, b.p, one, c.p);
+    }
+    void sum(F x, F y, int cols) {
+        int64_t zero = 0;
+        auto dim = aclCreateIntArray(&zero, 1);
+        Desc a(x, {L, cols}, ACL_FLOAT), b(y, {cols}, ACL_FLOAT);
+        submit("reduce", aclnnReduceSumGetWorkspaceSize, aclnnReduceSum, a.p, dim, false, ACL_FLOAT,
+               b.p);
+        aclDestroyIntArray(dim);
+    }
+    // Forward saves 1,087 floats per token. The adjoint uses 1,762
+    // temporary floats per token. The scan owns [384,800) in this arena.
+    // Keep the incoming 4x4 matrix outside the Gram output region.
+    void state(B *p, bool back, const Pack *fn) {
+        auto raw = (F)p[0], rate = (F)p[1], same = (F)p[2], w = (F)p[5], b = (F)p[6], v0 = (F)p[7],
+             c = (F)p[8], params = (F)p[9];
+        F x = (F)p[10], mem = x + 96 * L, d = mem + 384 * L, norm = d + 384 * L, z = norm + 4 * L,
+          avg = z + 24 * L;
+        F h = avg + L, act = h + 48 * L, write = act + 48 * L, trace = write + L, y = (F)p[12],
+          len = trace + 96 * L;
+        F scratch = (F)p[11], packed = scratch + 384 * L;
+        auto scan = [&](F a, F weights, F out, int heads) {
+            check(fn[0](40, s, a, weights, same, packed, x, x, x, x, heads, back ? 2 : 0), "local");
+            check(fn[0](40, s, packed, weights, same, out, x, x, x, x, heads, back ? 3 : 1),
+                  "carry");
+        };
+        auto unit = [&](F a, F out, F src, F dest, F r, int n) {
+            check(fn[1](40, s, a, out, src, dest, r, x, x, x, n, back ? 3 : 2), "unit");
+        };
+        Desc pre(h, {L, 48}, ACL_FLOAT), hidden(act, {L, 48}, ACL_FLOAT),
+            gate(write, {L}, ACL_FLOAT);
+        if (!back) {
+            gather(raw, p[3], x);
+            scan(x, rate, scratch, 4);
+            check(fn[2](40, s, scratch, same, mem, x, x, x, x, x, 4, 0), "link");
+            unit(mem, d, x, x, norm, 4 * L);
+            F a = scratch, gram = a + 8 * L, out = gram + 16 * L, logit = out + L;
+            check(fn[3](40, s, x, mem, d, a, x, x, x, x, L, 2), "stats");
+            bmm(d, d, gram, L, 4, 96, 4, false, true);
+            check(fn[4](40, s, a, gram, z, avg, x, x, x, x, L, 0), "features");
+            project(z, w, h, L, 24, 48, false, true, b);
+            submit("activation", aclnnSiluGetWorkspaceSize, aclnnSilu, pre.p, hidden.p);
+            project(act, v0, out, L, 48, 1, false, true, c);
+            check(fn[5](40, s, avg, out, params, logit, x, x, x, x, L, 0), "logit");
+            Desc logits(logit, {L}, ACL_FLOAT);
+            submit("gate", aclnnSigmoidGetWorkspaceSize, aclnnSigmoid, logits.p, gate.p);
+            scan(x, write, scratch, 1);
+            check(fn[2](40, s, scratch, same, trace, x, x, x, x, x, 1, 0), "link");
+            gather(trace, p[4], packed);
+            unit(packed, y, x, x, len, L);
+        } else {
+            F dy = (F)p[13], dx = (F)p[14], dr = (F)p[15], dw = (F)p[16], db = (F)p[17],
+              dv0 = (F)p[18], dc = (F)p[19], dp = (F)p[20];
+            F tmp = scratch + 1568 * L, tx = tmp + 96 * L, da = tx + 96 * L, dg = da + L;
+            unit(x, y, dy, scratch, len, L);
+            gather(scratch, p[3], tx);
+            scan(tx, write, scratch, 1);
+            check(fn[6](40, s, scratch, x, trace, write, tmp, da, x, x, 1, 0), "trace_grad");
+            Desc upstream(da, {L}, ACL_FLOAT), dlog(dg, {L}, ACL_FLOAT);
+            submit("sigmoid_grad", aclnnSigmoidBackwardGetWorkspaceSize, aclnnSigmoidBackward,
+                   upstream.p, gate.p, dlog.p);
+            sum(dg, dc, 1);
+            binary(dg, avg, da, L, true);
+            sum(da, dp, 1);
+            project(dg, act, dv0, 1, L, 48, true);
+            F dh = scratch, du = dh + 48 * L, dz = du + 48 * L, ds = dz + 24 * L,
+              gram = scratch + 384 * L;
+            project(dg, v0, du, L, 1, 48);
+            Desc dact(du, {L, 48}, ACL_FLOAT), dpre(dh, {L, 48}, ACL_FLOAT);
+            submit("silu_grad", aclnnSiluBackwardGetWorkspaceSize, aclnnSiluBackward, dact.p, pre.p,
+                   dpre.p);
+            sum(dh, db, 48);
+            project(dh, z, dw, 48, L, 24, true);
+            project(dh, w, dz, L, 48, 24);
+            check(fn[4](40, s, ds, gram, dz, params, dg, x, x, x, L, 1), "split");
+            F md = scratch + 416 * L, dd = md + 384 * L, dcross = dd + 384 * L;
+            check(fn[3](40, s, x, mem, d, ds, tx, md, dd, x, L, 3), "stats_grad");
+            check(fn[7](40, s, d, gram, scratch, x, x, x, x, x, L, 0), "gram_grad");
+            binary(dd, scratch, scratch, 384 * L);
+            unit(mem, d, scratch, dd, norm, 4 * L);
+            binary(dd, md, scratch, 384 * L);
+            // Keep both direct derivatives out of the prefix-scan scratch.
+            binary(tmp, tx, dcross, 96 * L);
+            scan(scratch, rate, dd, 4);
+            check(fn[6](40, s, dd, x, mem, rate, scratch, dr, x, x, 4, 0), "rates_grad");
+            binary(dcross, scratch, md, 96 * L);
+            gather(md, p[4], dx);
+        }
+    }
+
+    void stats_layout(F a, F b, bool reverse) {
+        Desc x(a, {512, reverse ? 16 : 3, reverse ? 3 : 16}, ACL_FLOAT);
+        Desc y(b, {512, reverse ? 3 : 16, reverse ? 16 : 3}, ACL_FLOAT);
+        int64_t dims[] = {0, 2, 1};
+        auto order = aclCreateIntArray(dims, 3);
+        submit("axes", aclnnPermuteGetWorkspaceSize, aclnnPermute, x.p, order, y.p);
+        aclDestroyIntArray(order);
+    }
+    void align(B *p, bool back, const Pack *fn) {
+        F q = (F)p[0], bias = (F)p[1], x = (F)p[2], mem = (F)p[3], w = (F)p[4], taps = (F)p[5];
+        F dir = (F)p[6], dn = dir + 96 * L, stats = dn + L, gates = stats + 3 * L,
+          len = gates + 2 * L, padded = len + 2 * L;
+        F y = (F)p[7], tmp = (F)p[8];
+        auto filter = reinterpret_cast<Taps>(fn[3]);
+        if (!back) {
+            check(fn[0](40, s, q, dir, q, q, dn, q, q, q, L, 0), "query_norm");
+            check(fn[1](40, s, x, mem, x, tmp, x, x, x, x, L, 0), "stats");
+            stats_layout(tmp, stats, false);
+            project(stats, w, tmp, L, 3, 2, false, true);
+            binary(tmp, bias, tmp + 2 * L, L * 2);
+            Desc logits(tmp + 2 * L, {L * 2}, ACL_FLOAT), gate(gates, {L * 2}, ACL_FLOAT);
+            submit("exp", aclnnExpGetWorkspaceSize, aclnnExp, logits.p, gate.p);
+            check(fn[2](40, s, x, dir, mem, gates, padded, q, q, q, L, 0), "pack");
+            check(filter(40, s, padded, taps, tmp, 128, 128), "align_filter");
+            check(fn[0](40, s, tmp, y, q, q, len, q, q, q, L * 2, 2), "key_norm");
+        } else {
+            F dy = (F)p[9], flip = (F)p[10], dq = (F)p[11], dg = (F)p[12], dx = (F)p[13],
+              dm = (F)p[14], dw = (F)p[15], dt = (F)p[16];
+            F dv = tmp + 192 * L + 23 * 192, da = dv + 192 * L, db = da + 96 * L;
+            check(fn[0](40, s, y, y, dy, tmp, len, q, q, q, L * 2, 3), "dkey_norm");
+            check(aclrtMemsetAsync(tmp + 192 * L, 23 * 192 * 4, 0, 23 * 192 * 4, s), "align_pad");
+            check(filter(40, s, tmp, flip, dv, 128, 128), "filter_grad");
+            check(reinterpret_cast<Taps>(fn[4])(40, s, padded, tmp, dt, 128, 128), "filter_dw");
+            check(fn[2](40, s, x, dir, mem, gates, dv, da, db, dg, L, 1), "gate_grad");
+            bmm(dg, stats, dw, 64, 2, 128, 3, true);
+            project(dg, w, tmp, L, 2, 3);
+            stats_layout(tmp, tmp + 3 * L, true);
+            check(fn[1](40, s, x, mem, x, tmp + 3 * L, tmp + 6 * L, tmp + 102 * L, x, x, L, 1),
+                  "dstats");
+            binary(da, tmp + 6 * L, dx, 96 * L);
+            binary(db, tmp + 102 * L, dm, 96 * L);
+            Desc u(db, {L * 96}, ACL_FLOAT), v(tmp, {L * 96}, ACL_FLOAT);
+            float scale = .12f;
+            auto factor = aclCreateScalar(&scale, ACL_FLOAT);
+            submit("query_grad", aclnnMulsGetWorkspaceSize, aclnnMuls, u.p, factor, v.p);
+            aclDestroyScalar(factor);
+            check(fn[0](40, s, dir, dir, tmp, dq, dn, q, q, q, L, 1), "dquery_norm");
+        }
+    }
+
+    void scalar(B x, B y, float scale) {
+        Desc in(x, L, C), out(y, L, C);
+        auto factor = aclCreateScalar(&scale, ACL_FLOAT);
+        submit("mix_scale", aclnnMulsGetWorkspaceSize, aclnnMuls, in.p, factor, out.p);
+        aclDestroyScalar(factor);
+    }
+    void features(B *p, bool back, Pack unit) {
+        // Two projections of the local features, with separate FP32 lengths.
+        B local = p[0], phrase = p[1], a = p[2], b = p[3];
+        B wa = p[4], wb = wa + 288 * C, la = wb + 96 * C, lb = la + 2 * 3 * L;
+        B key = p[5], hist = p[6], tmp = p[7], buf = tmp + L * 288;
+        if (!back) {
+            cast(a, wa, 288 * C);
+            cast(b, wb, 96 * C);
+            mm(local, wa, tmp, L, C, 288, false, true);
+            cast(tmp, buf, L * 288, true);
+            check(unit(40, s, buf, key, key, key, la, key, key, key, 3 * L, 0), "local_norm");
+            mm(phrase, wb, tmp, L, C, 96, false, true);
+            cast(tmp, buf, L * 96, true);
+            check(unit(40, s, buf, hist, hist, hist, lb, hist, hist, hist, L, 0), "phrase_norm");
+        } else {
+            check(unit(40, s, key, key, p[8], buf, la, key, key, key, 3 * L, 1), "local_norm_grad");
+            cast(buf, tmp, L * 288);
+            grad(tmp, local, wa, p[10], p[12], buf, C, 288);
+            check(unit(40, s, hist, hist, p[9], buf, lb, key, key, key, L, 1), "phrase_norm_grad");
+            cast(buf, tmp, L * 96);
+            grad(tmp, phrase, wb, p[11], p[13], buf, C, 96);
+        }
+    }
+    void inject(B *p, bool back, bool upper) {
+        B phrase = p[0], mem = p[1], w = p[2], read = p[3], x = p[4], skip = p[5];
+        B wa = p[6], wb = wa + C * C, m = wb + 96 * C;
+        B tmp = p[7], a = tmp, b = a + N, c = b + N;
+        if (!back) {
+            cast(mem, m, L * 96);
+            cast(w, wa, C * C);
+            cast(read, wb, 96 * C);
+            mm(phrase, wa, a, L, C, C, false, true);
+            scalar(a, b, .04f);
+            if (upper)
+                scalar(x, a, .01f);
+            add(upper ? a : x, b, c);
+            mm(m, wb, a, L, 96, C, false, true);
+            scalar(a, b, .25f);
+            add(c, b, upper ? a : p[8]);
+            if (upper)
+                add(a, skip, p[8]);
+        } else {
+            B g = p[8];
+            scalar(g, a, .04f);
+            grad(a, phrase, wa, p[9], p[11], b, C, C);
+            scalar(g, a, .25f);
+            grad(a, m, wb, c, p[12], b, 96, C);
+            cast(c, p[10], L * 96, true);
+            if (upper)
+                scalar(g, p[13], .01f);
+        }
+    }
+
+    void lowrank(B *p, const Pack *fn) {
+        constexpr int rows = L * 64;
+        auto dots = p[0], prior = p[1], par = p[2], ids = p[3], out = p[4], tape = p[5];
+        F sims = (F)p[6], wide = sims + 3 * rows, gate = wide + 8 * rows, arg = gate + 24,
+          prod = arg + rows;
+        check(fn[0](40, s, dots, par, sims, wide, gate, arg, dots, dots, L, 0), "rank_pack");
+        project(wide, gate, prod, rows, 8, 3, false, true);
+        F plus = wide, mix = wide + 3 * rows;
+        Desc src(prod, {L, 64, 3}, ACL_FLOAT), bias(prior, {L, 1, 3}, ACL_FLOAT),
+            sum(plus, {L, 64, 3}, ACL_FLOAT), m(mix, {L, 64, 3}, ACL_FLOAT);
+        submit("prior", aclnnAddGetWorkspaceSize, aclnnAdd, src.p, bias.p, one, sum.p);
+        submit("mix", aclnnSoftmaxGetWorkspaceSize, aclnnSoftmax, sum.p, int64_t(-1), m.p);
+        binary(sims, mix, prod, 3 * rows, true);
+        F loc = wide + 6 * rows, base = loc + rows, logits = sims, logp = sims + rows, prob = prod,
+          sig = prod + rows;
+        Desc z(loc, {L, 64}, ACL_FLOAT);
+        int64_t index = 2;
+        auto dim = aclCreateIntArray(&index, 1);
+        submit("locations", aclnnReduceSumGetWorkspaceSize, aclnnReduceSum, src.p, dim, false,
+               ACL_FLOAT, z.p);
+        aclDestroyIntArray(dim);
+        float upper = 20;
+        auto threshold = aclCreateScalar(&upper, ACL_FLOAT);
+        Desc x(arg, {L, 64}, ACL_FLOAT), sp(base, {L, 64}, ACL_FLOAT);
+        submit("softplus", aclnnSoftplusGetWorkspaceSize, aclnnSoftplus, x.p, one, threshold, sp.p);
+        aclDestroyScalar(threshold);
+        check(fn[1](40, s, ids, loc, base, logits, dots, dots, dots, dots, L, 0), "score_mask");
+        Desc scores(logits, {L, 64}, ACL_FLOAT), lh(logp, {L, 64}, ACL_FLOAT);
+        submit("confidence", aclnnLogSoftmaxGetWorkspaceSize, aclnnLogSoftmax, scores.p,
+               int64_t(-1), lh.p);
+        check(fn[2](40, s, dots, ids, loc, logp, out, dots, dots, dots, L, 0), "choose");
+        Desc hp(prob, {L, 64}, ACL_FLOAT), sa(sig, {L, 64}, ACL_FLOAT);
+        submit("probs", aclnnExpGetWorkspaceSize, aclnnExp, lh.p, hp.p);
+        submit("slope", aclnnSigmoidGetWorkspaceSize, aclnnSigmoid, x.p, sa.p);
+        check(fn[3](40, s, mix, loc, prob, sig, tape, dots, dots, dots, L, 0), "score_tape");
+    }
+
     void layer(B *p, int h, int mode, bool back, Pack pack) {
         // 0 x,1 pre_buf,2 raw,3 gamma,4 cs,5 coeff,6 mask,7 q,8 k,9 v,10 out,11 max,12 sum,13
         // post_buf forward:14 norm,15 qkv,16 wo,17 g,18 gate,19 down,20 y,21 tmp backward:14 dy,15
@@ -274,6 +596,59 @@ extern "C" int train_block(B *args, int count, int h, int flags, void *launch) {
         return 0;
     } catch (const std::exception &e) {
         fprintf(stderr, "train_block %s\n", e.what());
+        return 1;
+    }
+}
+// A group holds device pointers only. The Python caller owns the buffers on
+// the same stream. Copy the pointer arrays before OpCommand queues its work.
+extern "C" int train_group(B *args, int count, int op, Op::Pack *kernels, int functions) {
+    try {
+        constexpr int inputs[] = {11, 14, 14, 22, 10, 18, 10, 15, 10, 15, 10, 15, 8};
+        constexpr int launches[] = {5, 4, 8, 8, 5, 5, 1, 1, 1, 1, 1, 1, 4};
+        if (op < 0 || op > 12 || count != inputs[op] || functions != launches[op])
+            return -1;
+        std::array<B, 22> p{};
+        std::array<Op::Pack, 8> fn{};
+        std::copy(args, args + count, p.begin());
+        std::copy(kernels, kernels + functions, fn.begin());
+        auto s = c10_npu::getCurrentNPUStream().stream();
+        at_npu::native::OpCommand cmd;
+        cmd.Name("FolioTrainGroup")
+            .SetCustomHandler([=]() mutable -> int {
+                try {
+                    Op run(s, p[count - 1]);
+                    bool back = op & 1;
+                    switch (op / 2) {
+                    case 0:
+                        run.reader(p.data(), back, fn.data());
+                        break;
+                    case 1:
+                        run.state(p.data(), back, fn.data());
+                        break;
+                    case 2:
+                        run.align(p.data(), back, fn.data());
+                        break;
+                    case 3:
+                        run.features(p.data(), back, fn[0]);
+                        break;
+                    case 4:
+                    case 5:
+                        run.inject(p.data(), back, op >= 10);
+                        break;
+                    case 6:
+                        run.lowrank(p.data(), fn.data());
+                        break;
+                    }
+                    return 0;
+                } catch (const std::exception &e) {
+                    fprintf(stderr, "FolioTrainGroup[%d] %s\n", op, e.what());
+                    return 1;
+                }
+            })
+            .Run();
+        return 0;
+    } catch (const std::exception &e) {
+        fprintf(stderr, "train_group %s\n", e.what());
         return 1;
     }
 }

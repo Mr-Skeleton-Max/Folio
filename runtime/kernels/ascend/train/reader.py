@@ -1,6 +1,4 @@
-"""The lower reader preserves the matmul reduction order for subsequent addressing.
-Both blocks share the same fused 65 + 16 sparse attention backward.
-"""
+"""Joint local and page attention, including the direct value output."""
 
 from functools import lru_cache
 
@@ -8,7 +6,10 @@ import torch
 from cold53 import Scores, values
 from torch.nn import functional as F
 
+from .groups import READER, submit
 from .native import launch
+
+N = 8192 * 256
 
 
 @lru_cache(2)
@@ -75,32 +76,56 @@ def _geometry(decay, version):
     return torch.cat((scale, mask)), decay.flip(0)
 
 
-def matrix_forward(self, a, k, v, m, p):
+def matrix_forward(ctx, self, a, k, v, m, bias, offset):
+    # The two halves of a Split Horizon score use separate matrix products.
+    # Keep the shared scale and halo tables across steps, until a restore.
     geometry, reverse = _geometry(self.decay, self.decay._version)
-    aq = m.new_empty((1024, 64, 32))
-    kp = m.new_empty((1024, 128, 32))
-    vp = m.new_empty((512, 128, 64))
-    launch("hot_pack", (a, k, v, aq, kp, vp), 8192)
-    # Two 32-wide products per head, one for each Split Horizon component.
-    pair = torch.bmm(aq, kp.transpose(1, 2))
-    hot = m.new_empty((512, 64, 128))
-    launch("hot_score", (pair, geometry, hot), 512)
-    hot = hot.view(128, 4, 64, 128).transpose(1, 2).reshape(1, 8192, 4, 128)
-    idx = m.new_empty((8192, 16))
-    scores = m.new_empty((1, 8192, 16, 4))
-    launch("pages_exact", (a, k, m, p, reverse, idx, scores), 8192)
-    # Normalize local and remote entries together. The existing sparse
-    # backward consumes these same weights and the original page order.
-    w = torch.cat((hot, scores.transpose(2, 3)), -1).softmax(-1)
-    hw = w[..., :128].reshape(-1, 64, 4, 128).transpose(1, 2)
-    y = (
-        torch.bmm(hw.reshape(512, 64, 128), vp)
-        .view(128, 4, 64, 64)
-        .transpose(1, 2)
-        .reshape(1, 8192, 4, 64)
+    p = torch.cat((bias, self.scale_conf, offset, bias, reverse.reshape(-1)))
+    tape = m.new_empty(8 * N + N // 4)
+    tmp = m.new_empty(7 * N)
+    h = m.new_empty((1, 8192, 64))
+    out = torch.empty_like(a)
+    submit(READER, a, k, v, m, p, geometry, tape, tmp, out, h)
+    ctx.save_for_backward(a, k, v, m, p, geometry, tape, h)
+    return out, h
+
+
+def matrix_backward(ctx, dy, dh):
+    a, k, v, m, p, geometry, tape, h = ctx.saved_tensors
+    tmp = m.new_empty(10 * N + 8192 * 4)
+    grad = m.new_zeros(3 * N + 8192 * 16)
+    result = a.new_empty((3, 1, 8192, 256))
+    submit(
+        READER + 1,
+        a,
+        k,
+        v,
+        m,
+        p,
+        geometry,
+        tape,
+        tmp,
+        h,
+        dy.contiguous(),
+        dh.contiguous(),
+        result,
+        grad,
     )
-    remote = values(v, w[..., 128:].transpose(2, 3), idx)
-    return (y + remote).bfloat16(), remote[:, :, 0], w
+    rest = grad[3 * N :].view(8192, 16)
+    dc = rest[None, :, :4]
+    dr = rest.sum(0)
+    return (
+        result[0].view_as(a),
+        result[1],
+        result[2],
+        None,
+        dc,
+        dr[4:8].clone(),
+        dr[8:12].clone(),
+        None,
+        None,
+        None,
+    )
 
 
 class Read(torch.autograd.Function):
@@ -121,6 +146,11 @@ class Read(torch.autograd.Function):
         ):
             raise ValueError("unexpected 8k sparse reader layout")
         m = torch.cat((chosen.float(), conf), -1)
+        ctx.tiled = exact in (2, 3)
+        if ctx.tiled:
+            if any(t.shape != (4,) for t in (bias, offset, self.scale_conf)):
+                raise ValueError("expected four heads")
+            return matrix_forward(ctx, self, a, k, v, m, bias, offset)
         # Four floats of alignment after parameters, eight guard values
         # for a vector load at the end of the reversed decay table.
         p = F.pad(
@@ -129,11 +159,7 @@ class Read(torch.autograd.Function):
             ),
             (0, 8),
         )
-        if exact == 2:
-            if any(t.shape != (4,) for t in (bias, offset, self.scale_conf)):
-                raise ValueError("expected four heads")
-            y, head, w = matrix_forward(self, a, k, v, m, p)
-        elif exact:
+        if exact:
             y, head, w = lower_forward(self, a, k, v, q, chosen, conf)
         else:
             w = p.new_empty((1, 8192, 4, 88))
@@ -145,6 +171,8 @@ class Read(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, dy, dh):
+        if ctx.tiled:
+            return matrix_backward(ctx, dy, dh)
         a, k, v, m, p, w = ctx.saved_tensors
         g = torch.cat((dy.flatten(2).float(), dh), -1)
         n = 8192 * 256

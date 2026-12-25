@@ -149,7 +149,112 @@ def check_candidates(card):
         )
 
 
+def check_exploration(card):
+    """Compare all 112 or 160 positions, including holes, sign ties and dense collisions."""
+    from train44 import candidates
+
+    from . import address
+
+    setup(card)
+    torch.manual_seed(411)
+    net = model(False)
+    with torch.no_grad():
+        q = torch.arange(8192, device="npu")
+        for h, layer in enumerate((net.lower, net.upper)):
+            for r in (1, 3, 33, 8192):
+                ids = torch.arange(8192) % r
+                key = torch.randn(r, 288)[ids][None].npu()
+                history = torch.randn(r, 96)[ids][None].npu()
+                ask = history.clone()
+                if r == 1:
+                    ask[..., 48:64] = 0.0
+                for e in (1, 2):
+                    layer.explore = e
+                    a = candidates(layer, key, history, ask, q)
+                    b = address.Encode.apply(
+                        key,
+                        history,
+                        ask,
+                        address.coeff(layer.lo, layer.hi),
+                        (e, layer.probe),
+                        True,
+                    )[2].long()
+                    diff = int((a != b).sum())
+                    print(
+                        json.dumps(
+                            {
+                                "block": h,
+                                "kinds": r,
+                                "explore": e,
+                                "compared": a.numel(),
+                                "diff": diff,
+                            }
+                        ),
+                        flush=True,
+                    )
+                    assert not diff
+
+
+def check_rank(card):
+    """Check wide confidence gradients, including the partial reduction tile."""
+    from .address import LowerRank, _rank
+    from .gate import Gate
+
+    setup(card)
+    torch.manual_seed(718)
+
+    def var(*shape):
+        return (torch.randn(*shape).npu() * 0.1).requires_grad_()
+
+    for width in (112, 160):
+        for case in ("full", "random", "tail", "mix"):
+            args = [
+                var(1, 8192, 4, width),
+                var(1, 8192, 3),
+                var(3, 3),
+                var(1).reshape(()),
+            ]
+            ids = torch.randint(0, 8192, (1, 8192, width)).float()
+            if case == "tail":
+                ids[..., :-4] = -1
+            elif case == "random":
+                ids[torch.rand_like(ids) < 0.3] = -1
+            elif case == "mix":
+                ids[:, ::2, :] = -1
+                ids[:, 1::2, :] = 8
+            ids = ids.npu()
+            pages, scores = _rank(*args, ids, Gate.apply)[:2]
+            actual, confidence = LowerRank.apply(*args, ids)
+            grad = torch.randn_like(scores) * (pages >= 0)
+            refs = torch.autograd.grad(scores, args, grad)
+            cur = torch.autograd.grad(confidence, args, grad)
+            errors = [
+                float((x - y).norm()) / max(float(x.norm()), 1.0)
+                for x, y in zip(refs, cur)
+            ]
+            same = torch.equal(pages, actual)
+            print(
+                json.dumps(
+                    {
+                        "width": width,
+                        "case": case,
+                        "rel": errors,
+                        "same": same,
+                        "conf": float((scores - confidence).abs().max()),
+                    }
+                ),
+                flush=True,
+            )
+            assert max(errors) < 2e-5 and same and torch.equal(scores, confidence)
+
+
 if __name__ == "__main__":
+    if sys.argv[2] == "rank":
+        check_rank(int(sys.argv[1]))
+        sys.exit(0)
+    if sys.argv[2] == "exploration":
+        check_exploration(int(sys.argv[1]))
+        sys.exit(0)
     if sys.argv[2] == "candidates":
         check_candidates(int(sys.argv[1]))
         sys.exit(0)

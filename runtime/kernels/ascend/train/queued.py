@@ -11,6 +11,8 @@ from stack import norm
 from torch.nn import functional as F
 
 from . import projections as pr
+from .groups import FEATURES, LOWER, UPPER
+from .groups import submit as group
 from .native import _tap_kernel, kernel, launch
 from .projections import _shift
 
@@ -318,31 +320,150 @@ def _positions(dev):
     j = torch.arange(L, device=dev, dtype=torch.int32)
     idx = j.float()
     qmul = pos(L, 4, 64, 512)[-1][None].to(dev)
-    return j + 536870912, idx, j + 64, qmul, _shift(dev)
+    shift, right = _shift(dev)
+    # Precompute every possible visible count, with eight guard elements
+    # for an aligned lookup. The origin shift is an exact power of two.
+    scale = (
+        (torch.arange(8200, dtype=torch.float32, device=dev) + 63).log()
+        / math.log(2048)
+    ).clamp_min(1)
+    return (
+        j + 536870912,
+        idx,
+        (qmul.view(16, 512, 4, 1) * shift.float()).flatten(),
+        right,
+        scale,
+    )
 
 
 def prepare(raw):
-    t = L
-    fix, idx, minend, qmul, (shift, right) = _positions(raw.device)
+    fix, idx, query, right, table = _positions(raw.device)
     order = (raw.flatten().int() * 8192 + fix).view(torch.float32).argsort()
-    undo = order.float().argsort()
-    tok = raw.flatten().index_select(0, order)
-    same = tok[1:] == tok[:-1]
-    nxt = F.pad(order[1:].int().masked_fill(~same, t), (0, 1), value=t)
-    end = torch.maximum(nxt.index_select(0, undo), minend)
-    mask = raw.new_empty((1, 1, t, t), dtype=torch.bool)
-    launch("expire8", (end.float(), idx, mask), 8192)
-    # At the first row of each 64-query tile, the visible set includes
-    # that query and the surviving prefix. All 63 following positions in
-    # the tile are new, so they contribute exactly 63 to its union size.
-    cnt = 8192 - mask.view(128, 64, 8192)[:, 0].float().sum(-1)
-    scale = (cnt.add(63).log() / math.log(2048)).clamp_min(1).view(-1, 1, 1)
-    left = (qmul.view(128, 64, 4) * scale).bfloat16().view(16, 512, 4, 1) * shift
-    packed = torch.cat(
-        (
-            left.flatten(),
-            scale.bfloat16().expand(-1, 64, 4).reshape(-1),
-            right.flatten(),
+    by = order.float()
+    undo = by.argsort()
+    same = torch.empty_like(idx)
+    end = torch.empty_like(idx)
+    launch("expire_pair", (raw.float(), by, undo.int(), idx, same, end), 8192)
+    mask = raw.new_empty((1, 1, 8192, 8192), dtype=torch.bool)
+    coef = right.new_empty(8192 * 12)
+    launch("expire_scaled", (end, idx, mask, table, query, right, coef), 8192)
+    return (mask, coef), (same[:, None, None], order, undo)
+
+
+class Keys(torch.autograd.Function):
+    """Local address keys and causal write features share one dispatch."""
+
+    @staticmethod
+    def forward(ctx, x, z, w, b):
+        check(x, torch.bfloat16, 1, L, COL)
+        check(z, torch.bfloat16, 1, L, COL)
+        check(w, torch.float32, 288, COL)
+        check(b, torch.float32, 96, COL)
+        buf = x.new_empty(384 * COL + 8 * L)
+        k = w.new_empty((1, L, 288))
+        h = w.new_empty((1, L, 96))
+        group(FEATURES, x, z, w, b, buf, k, h, x.new_empty(L * 288 * 3), x)
+        ctx.save_for_backward(x, z, w, b, buf, k, h)
+        return k, h
+
+    @staticmethod
+    def backward(ctx, dk, dh):
+        x, z, w, b, buf, k, h = ctx.saved_tensors
+        dx, dz, dw, db = map(torch.empty_like, (x, z, w, b))
+        group(
+            FEATURES + 1,
+            x,
+            z,
+            w,
+            b,
+            buf,
+            k,
+            h,
+            x.new_empty(L * 288 * 3),
+            dk.contiguous(),
+            dh.contiguous(),
+            dx,
+            dz,
+            dw,
+            db,
         )
+        return dx, dz, dw, db
+
+
+class Inject(torch.autograd.Function):
+    """Read the per-token state and preserve the cross-block residual."""
+
+    @staticmethod
+    def forward(ctx, phrase, mem, w, r, x, skip):
+        check(phrase, torch.bfloat16, 1, L, COL)
+        check(mem, torch.float32, 1, L, 96)
+        check(w, torch.float32, COL, COL)
+        check(r, torch.float32, COL, 96)
+        check(x, torch.bfloat16, 1, L, COL)
+        if skip is not None:
+            check(skip, torch.bfloat16, 1, L, COL)
+        buf = x.new_empty(352 * COL + L * 96)
+        y = torch.empty_like(x)
+        ctx.upper = skip is not None
+        group(
+            UPPER if ctx.upper else LOWER,
+            phrase,
+            mem,
+            w,
+            r,
+            x,
+            skip if ctx.upper else x,
+            buf,
+            x.new_empty(3 * L * COL),
+            y,
+        )
+        ctx.save_for_backward(phrase, mem, w, r, buf)
+        return y
+
+    @staticmethod
+    def backward(ctx, g):
+        x, m, w, r, buf = ctx.saved_tensors
+        dx, dm, dw, dr = map(torch.empty_like, (x, m, w, r))
+        dz = torch.empty_like(x) if ctx.upper else x
+        group(
+            UPPER + 1 if ctx.upper else LOWER + 1,
+            x,
+            m,
+            w,
+            r,
+            x,
+            x,
+            buf,
+            x.new_empty(3 * L * COL),
+            g.contiguous(),
+            dx,
+            dm,
+            dw,
+            dr,
+            dz,
+        )
+        return dx, dm, dw, dr, dz if ctx.upper else g, g if ctx.upper else None
+
+
+def inputs(layer, raw, group, x, bridge, skip, *, state_fn, project_taps, **kw):
+    local = project_taps(x, layer.unit, layer.reduce.weight)
+    phrase = (
+        local
+        if bridge is None
+        else project_taps(bridge, layer.unit, layer.reduce.weight)
     )
-    return (mask, packed), (F.pad(same, (1, 0)).float()[:, None, None], order, undo)
+    w = layer.first.weight.view(1, 96, 8, 32) * layer.support[:3, None, :, None]
+    key, hist = Keys.apply(
+        local, F.pad(phrase[:, :, :224], (0, 32)), w.view(288, 256), layer.write.weight
+    )
+    first = layer.net.layers[0]
+    layer.memory = state_fn(first, hist, group)
+    z = Inject.apply(
+        phrase,
+        layer.memory,
+        layer.mix.weight,
+        first.read.weight,
+        x if bridge is None else bridge,
+        skip,
+    )
+    return z, key, hist

@@ -65,7 +65,8 @@ def folio_objective(net, exploration_loss, tiled=False):
 
     def module(layer, raw, embedded, value, layout, group, bridge=None, skip=None):
         lower = layer is net.lower
-        z, key, hist = inputs(
+        features = queued.inputs if tiled else inputs
+        z, key, hist = features(
             layer,
             raw,
             group,
@@ -101,7 +102,7 @@ def folio_objective(net, exploration_loss, tiled=False):
             chosen,
             conf,
             q,
-            2 if tiled and lower else lower,
+            (2 if lower else 3) if tiled else lower,
         )
         if tiled:
             return queued.combine(layer, h, y, head, lower), chosen

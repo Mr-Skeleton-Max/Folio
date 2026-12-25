@@ -44,7 +44,7 @@ __aicore__ inline void best4(Vec ids, Vec score, Vec out) {
         out.SetValue(8 + k, (float)picks[k]);
     }
 }
-__aicore__ inline void dot3(Vec dst, Vec x, Vec tmp, float a, float b, float c) {
+template <int N> __aicore__ inline void dot3(Vec dst, Vec x, Vec tmp, float a, float b, float c) {
     Muls(dst, x, a, N);
     Muls(tmp, x[N], b, N);
     Muls(tmp[N], x[2 * N], c, N);
@@ -54,9 +54,23 @@ __aicore__ inline void dot3(Vec dst, Vec x, Vec tmp, float a, float b, float c) 
     Add(dst, dst, tmp[N], N);
     PipeBarrier<PIPE_V>();
 }
-template <bool Back>
+// Wide exploration normalizes over a whole row. Reduce full 64-float
+// vector lanes and the final partial lane with the same row stride.
+template <int Width, int B> __aicore__ inline void row_sum(Vec dst, Vec src, Vec tmp) {
+    WholeReduceSum(dst, src, 64, B, 1, 1, Width / 8);
+    for (int at = 64; at < Width; at += 64) {
+        int lanes = Width - at < 64 ? Width - at : 64;
+        WholeReduceSum(tmp, src[at], lanes, B, 1, 1, Width / 8);
+        PipeBarrier<PIPE_V>();
+        Add(dst, dst, tmp, B);
+        PipeBarrier<PIPE_V>();
+    }
+}
+template <bool Back, int Width = 64>
 __aicore__ inline void run(GM_ADDR dots, GM_ADDR prior, GM_ADDR params, GM_ADDR ids, GM_ADDR result,
                            GM_ADDR tape, GM_ADDR dg, GM_ADDR dp, uint32_t t) {
+    constexpr int B = Width == 64 ? 16 : 8, N = Width * B;
+    static_assert(Width == 64 || (Back && (Width == 112 || Width == 160)), "invalid rank width");
     auto X = tensor(dots), P = tensor(prior), W = tensor(params), I = tensor(ids),
          O = tensor(result), S = tensor(tape), G = tensor(dg), D = tensor(dp);
     TPipe pipe;
@@ -76,7 +90,7 @@ __aicore__ inline void run(GM_ADDR dots, GM_ADDR prior, GM_ADDR params, GM_ADDR 
     float thr = w.GetValue(9);
     for (int j = GetBlockIdx(); j < int(t / B); j += GetBlockNum()) {
         for (int i = 0; i < 4; i++)
-            DataCopy(x[i * N], X[j * N * 4 + i * 64], {B, 8, 24, 0});
+            DataCopy(x[i * N], X[j * N * 4 + i * Width], {B, Width / 8, 3 * Width / 8, 0});
         DataCopy(id, I[j * N], N);
         if (!Back)
             DataCopy(pr, P[j * 3 * B], 3 * B);
@@ -92,7 +106,7 @@ __aicore__ inline void run(GM_ADDR dots, GM_ADDR prior, GM_ADDR params, GM_ADDR 
             Brcb(wide, pr, 3 * B / 8, {1, 8});
             Duplicate(out, 0.f, B * 16);
             for (int i = 0; i < 3; i++) {
-                dot3(mix[i * N], x, tmp, weight[i * 3], weight[i * 3 + 1], weight[i * 3 + 2]);
+                dot3<N>(mix[i * N], x, tmp, weight[i * 3], weight[i * 3 + 1], weight[i * 3 + 2]);
                 Add(mix[i * N], mix[i * N], wide[i * 8], 64, B, {1, 1, 0, 8, 8, 3});
             }
             PipeBarrier<PIPE_V>();
@@ -195,8 +209,8 @@ __aicore__ inline void run(GM_ADDR dots, GM_ADDR prior, GM_ADDR params, GM_ADDR 
                         continue;
                     float grad = dy.GetValue(i * 4 + k);
                     total += grad;
-                    if (ix < 64)
-                        a.SetValue(i * 64 + ix, grad);
+                    if (ix < Width)
+                        a.SetValue(i * Width + ix, grad);
                 }
                 r.SetValue(i, total);
             }
@@ -204,7 +218,9 @@ __aicore__ inline void run(GM_ADDR dots, GM_ADDR prior, GM_ADDR params, GM_ADDR 
             Brcb(wide, r, B / 8, {1, 8});
             Mins(c, id, 0.f, N);
             PipeBarrier<PIPE_V>();
-            Mul(b, prob, wide, 64, B, {1, 1, 0, 8, 8, 1});
+            for (int at = 0; at < Width; at += 64)
+                Mul(b[at], prob[at], wide, Width - at < 64 ? Width - at : 64, B,
+                    {1, 1, 0, Width / 8, Width / 8, 1});
             Adds(c, c, 1.f, N);
             PipeBarrier<PIPE_V>();
             Sub(b, a, b, N);
@@ -225,22 +241,22 @@ __aicore__ inline void run(GM_ADDR dots, GM_ADDR prior, GM_ADDR params, GM_ADDR 
             PipeBarrier<PIPE_V>();
             Mul(dgate, dgate, dx, 3 * N);
             PipeBarrier<PIPE_V>();
-            WholeReduceSum(small[12 * B], dx[3 * N], 64, B, 1, 1, 8);
+            row_sum<Width, B>(small[12 * B], dx[3 * N], r);
             for (int i = 0; i < 3; i++) {
-                dot3(a, dgate, tmp, weight[i], weight[i + 3], weight[i + 6]);
+                dot3<N>(a, dgate, tmp, weight[i], weight[i + 3], weight[i + 6]);
                 Add(dx[i * N], dx[i * N], a, N);
-                WholeReduceSum(small[i * B], dgate[i * N], 64, B, 1, 1, 8);
+                row_sum<Width, B>(small[i * B], dgate[i * N], r);
                 for (int k = 0; k < 3; k++) {
                     Mul(b, dgate[i * N], x[k * N], N);
                     PipeBarrier<PIPE_V>();
-                    WholeReduceSum(small[(3 + 3 * i + k) * B], b, 64, B, 1, 1, 8);
+                    row_sum<Width, B>(small[(3 + 3 * i + k) * B], b, r);
                     PipeBarrier<PIPE_V>();
                 }
             }
             Muls(dx[N], dx[N], 4.f, 2 * N);
             PipeBarrier<PIPE_ALL>();
             for (int i = 0; i < 4; i++)
-                DataCopy(P[j * N * 4 + i * 64], dx[i * N], {B, 8, 0, 24});
+                DataCopy(P[j * N * 4 + i * Width], dx[i * N], {B, Width / 8, 0, 3 * Width / 8});
             DataCopy(D[j * 13 * B], small, 13 * B);
         }
         PipeBarrier<PIPE_ALL>();
@@ -250,7 +266,11 @@ __aicore__ inline void run(GM_ADDR dots, GM_ADDR prior, GM_ADDR params, GM_ADDR 
 extern "C" __global__ __aicore__ void rank64(GM_ADDR dots, GM_ADDR prior, GM_ADDR params,
                                              GM_ADDR ids, GM_ADDR result, GM_ADDR tape, GM_ADDR dg,
                                              GM_ADDR dp, uint32_t t, uint32_t back) {
-    if (back)
+    if (back == 112)
+        routing::run<true, 112>(dots, prior, params, ids, result, tape, dg, dp, t);
+    else if (back == 160)
+        routing::run<true, 160>(dots, prior, params, ids, result, tape, dg, dp, t);
+    else if (back)
         routing::run<true>(dots, prior, params, ids, result, tape, dg, dp, t);
     else
         routing::run<false>(dots, prior, params, ids, result, tape, dg, dp, t);

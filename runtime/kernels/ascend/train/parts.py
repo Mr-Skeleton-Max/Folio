@@ -49,7 +49,7 @@ def measure(card, mode):
 
         wrap(impl, "prepare", "layout")
         wrap(deep, "state", "state")
-        wrap(deep, "inputs", "features+state")
+        wrap(impl, "inputs", "features+state")
         wrap(
             impl,
             "block",
@@ -57,11 +57,15 @@ def measure(card, mode):
         )
         wrap(deep, "locate", "route")
         wrap(impl, "project", "reader_projection")
-        wrap(deep, "read", lambda *args: "read_lower" if args[-1] else "read_upper")
+        wrap(
+            deep,
+            "read",
+            lambda *args: "read_lower" if args[-1] in (True, 2) else "read_upper",
+        )
         wrap(
             reader,
             "matrix_forward" if mode == "tiled" else "lower_forward",
-            "read_lower.inner",
+            "read_matrix.inner" if mode == "tiled" else "read_lower.inner",
         )
         if mode == "tiled":
             wrap(queued, "combine", "reader_output")

@@ -1,11 +1,11 @@
 """Exclusive per-token affine scans for the 8192-token resident path."""
 
 import torch
-from fusion35 import Filter
 from torch.nn import functional as F
 
+from .groups import ALIGN, STATE, submit
 from .native import launch, normalize
-from .queued import Align
+from .queued import Align, L, check
 
 
 class _Order(torch.autograd.Function):
@@ -64,6 +64,8 @@ class _Previous(torch.autograd.Function):
 
 
 def state(layer, history, group, *, tiled=False):
+    if tiled and layer.intervene != "blind":
+        return fused(layer, history, group)
     tokens, order, undo = group
     v = _Order.apply(history.flatten(0, 1), order, undo)
     same = (
@@ -126,13 +128,144 @@ def _write(self, v, m):
     ).sigmoid()[:, None]
 
 
+class State(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, rate, same, order, undo, w, b, v, c, base, slope):
+        check(x, torch.float32, 1, L, 96)
+        check(rate, torch.float32, 1, 4, 1)
+        check(same, torch.float32, L, 1, 1)
+        check(order, torch.long, L)
+        check(undo, torch.long, L)
+        check(w, torch.float32, 48, 24)
+        check(b, torch.float32, 48)
+        check(v, torch.float32, 1, 48)
+        check(c, torch.float32, 1)
+        check(base, torch.float32)
+        check(slope, torch.float32)
+        params = F.pad(torch.stack((base, slope)), (0, 6))
+        rate = F.pad(rate.flatten(), (0, 4))
+        tape = x.new_empty(1088 * L)
+        tmp = x.new_empty(800 * L)
+        y = torch.empty_like(x)
+        submit(STATE, x, rate, same, order, undo, w, b, v, c, params, tape, tmp, y)
+        ctx.save_for_backward(x, rate, same, order, undo, w, b, v, c, params, tape, y)
+        return y
+
+    @staticmethod
+    def backward(ctx, dy):
+        x, rate, same, order, undo, w, b, v, c, params, tape, y = ctx.saved_tensors
+        tmp = x.new_empty(1762 * L)
+        dx, dw, db, dv, dc = (torch.empty_like(t) for t in (x, w, b, v, c))
+        dr = x.new_empty((128, 4, 64))
+        dp = x.new_empty(())
+        submit(
+            STATE + 1,
+            x,
+            rate,
+            same,
+            order,
+            undo,
+            w,
+            b,
+            v,
+            c,
+            params,
+            tape,
+            tmp,
+            y,
+            dy.contiguous(),
+            dx,
+            dr,
+            dw,
+            db,
+            dv,
+            dc,
+            dp,
+        )
+        return (
+            dx,
+            dr.sum((0, 2)).view(1, 4, 1),
+            None,
+            None,
+            None,
+            dw,
+            db,
+            dv,
+            dc,
+            dc.reshape(()).clone(),
+            dp,
+        )
+
+
+def fused(
+    layer,
+    history,
+    group,
+):
+    a, _, b = layer.judge
+    return State.apply(
+        history,
+        layer.rate(),
+        *group,
+        a.weight,
+        a.bias,
+        b.weight,
+        b.bias,
+        layer.base,
+        layer.slope,
+    )
+
+
+class AlignFilter(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, q, g, hist, mem, w, taps):
+        check(q, torch.float32, 1, L, 96)
+        check(g, torch.float32, 1, L, 2)
+        check(hist, torch.float32, 1, L, 96)
+        check(mem, torch.float32, 1, L, 96)
+        check(w, torch.float32, 2, 3)
+        check(taps, torch.float32, 24, 192)
+        tape = q.new_empty(296 * L + 23 * 192)
+        tmp = q.new_empty(192 * L)
+        y = q.new_empty(1, L, 2, 96)
+        submit(ALIGN, q, g, hist, mem, w, taps, tape, y, tmp)
+        ctx.save_for_backward(q, g, hist, mem, w, taps, tape, y)
+        return y
+
+    @staticmethod
+    def backward(ctx, dy):
+        q, g, hist, mem, w, taps, tape, y = ctx.saved_tensors
+        tmp = q.new_empty(576 * L + 23 * 192)
+        dq, dg, dx, dm = (torch.empty_like(t) for t in (q, g, hist, mem))
+        dw = q.new_empty(64, 2, 3)
+        dt = q.new_empty(128, 24, 192)
+        submit(
+            ALIGN + 1,
+            q,
+            g,
+            hist,
+            mem,
+            w,
+            taps,
+            tape,
+            y,
+            tmp,
+            dy.contiguous(),
+            taps.flip(0),
+            dq,
+            dg,
+            dx,
+            dm,
+            dw,
+            dt,
+        )
+        return dq, dg, dx, dm, dw.sum(0), dt.sum(0)
+
+
 def align(self, h, hist, mem):
     q, g = Align.apply(h, self.unit, self.second.weight, self.gate.weight)
-    query = mem + 0.12 * normalize(q, dim=-1)
-    stats = Moments.apply(hist, mem, None).transpose(1, 2).reshape(1, 8192, 3)
-    gates = g + self.affinity(stats)
-    values = torch.stack((hist, query), 2) * gates.exp()[..., None]
     taps = self.sign[:, None, :] * self.lag.exp()[..., None]
-    pooled = Filter.apply(values.flatten(2), taps.flatten(1))
-    key, ask = normalize(pooled.view(1, 8192, 2, 96), dim=-1, eps=1e-5).unbind(2)
+    key, ask = AlignFilter.apply(
+        q, g, hist, mem, self.affinity.weight, taps.flatten(1)
+    ).unbind(2)
     return key, ask, None
