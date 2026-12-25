@@ -1,8 +1,113 @@
 # Training Folio on Ascend 910B3
 
-## 8k training with fused indexing
+## 8k training with matrix-based sparse readers
 
-The latest `tiled` path reaches **138,765 input tokens/s per card** on Ascend 910B3. It keeps the two-block architecture, Split Horizon coefficients, 32k vocabulary, all 8,191 next-token targets and the original training schedule. It runs on the accelerator throughout the step. The long host-replay and SSD decode paths use separate kernels.
+At the standard 64-candidate budget per query per block, two-block Folio and fused Full12 reach similar training throughput on Ascend 910B3. In the first crossover Folio ran at **189,745 input tokens/s**, up **39.3%** from the previous Folio implementation. Full12 reached **185,658 tokens/s**. The first 1,250 steps from scratch use wider candidate lists. We report those phases separately below.
+
+[Measurements](validation/train-910b3-reader.jsonl) · [Reader forward](../runtime/kernels/ascend/train/matrix_reader.cpp) · [Reader backward](../runtime/kernels/ascend/train/matrix_grad.cpp) · [Native submission](../runtime/kernels/ascend/train/block_queue.cpp) · [Counter probe](../runtime/kernels/ascend/train/probe_reader.py)
+
+### Full training steps
+
+Each of two boards ran all three implementations in separate processes. Card 0 ran the previous Folio, Full12 and the new Folio in that order. Card 1 ran Full12, the new Folio and the previous Folio. Each process restored its released mixed checkpoint, warmed up on four PG19 rows and measured 192 updates on rows 4–195 of `train00.bin`. Folio has 16,575,398 parameters and Full12 has 16,654,080. Both use one sequence of 8,192 tokens, a 32k vocabulary, all 8,191 next-token labels and the same tiled loss. Full12 uses CANN fused causal attention and its fused gradient in all 12 layers.
+
+Wall time includes transfer, clearing gradients, forward, backward, clipping, fused AdamW at 1e-5 and synchronization after each step. Device events measure the middle three intervals. Pooled single-card throughput divides total tokens by the sum of the two run times. Peak is the higher maximum tensor allocation after warmup.
+
+| Model | Card 0 tok/s | Card 1 tok/s | Pooled tok/s | Forward ms | Backward ms | Clip + update ms | Wall ms | Peak MiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Folio (2d218b1) | 135,370 | 137,127 | 136,243 | 29.63 | 28.20 | 1.95 | 60.13 | 1,744 |
+| Folio (matrix readers) | 192,160 | 187,390 | **189,745** | 20.45 | 20.57 | 1.85 | 43.17 | 1,859 |
+| Full12 | 186,166 | 185,153 | 185,658 | 16.48 | 25.63 | 1.76 | 44.12 | 1,447 |
+
+Folio saved 16.95 ms per step over the previous revision at a cost of 115 MiB of peak allocation. Compared with Full12, Folio spent 3.97 ms more on forward and 5.06 ms less on backward. The small net difference is sensitive to placement and run variation.
+
+The final code (6b594c3) repeated the crossover with 384 measured steps per arm per card. Card 0 started with Full12 and card 1 started with Folio. Folio reached **187,818** and Full12 **184,408** tokens/s per card (+1.85% for Folio). The pooled 95th-percentile step time was 45.07 ms for Folio and 45.19 ms for Full12.
+
+On two 910B3s the final build processed **358,432 tokens/s** for Folio and **344,821** for Full12 with synchronous data parallelism. Folio reaches 1.91× its single-card rate. Each rank processes a different row and gradients are averaged before clipping. Synchronization and clipping averaged 3.91 and 4.01 ms on the two Folio ranks, compared with 4.08 and 4.04 ms for Full12. Rates use the longer elapsed time across ranks over 192 measured steps. Packed parameters agreed across ranks at the end of each run. The earlier two-card Folio run (`sync4`) reached 358,118 tokens/s.
+
+### Work on the matrix engine
+
+Each reader groups 64 queries with a 64-row left halo and the current tile. The per-query mask retains positions from `t-64` through `t`, clipped at zero. It excludes those same positions from the four remote pages. The two 32-channel parts of each Split Horizon dot product share a batched matrix call. After applying the distance coefficient, the 128 local columns and 16 page columns share a single FP32 softmax. A second matrix call applies the local values. The remote page lists vary by query and use indexed vector operations.
+
+Backward reuses the FP32 probabilities and unrounded output. The softmax derivative includes the separate gradient from the direct value head. Four matrix products compute local gradients for probabilities, values, queries and keys. A source tile receives contributions from its own group and the next group's halo. The kernel folds these together, adds FP32 gradients scattered from remote pages and rounds once to BF16. Both readers now follow this path. Each submits a single native operation per direction that enqueues multiple kernels on the current stream.
+
+The probe captures activations and both output gradients from the same PG19 example (zero-based row 2). Each block runs six warmups and 64 timed repetitions. Times are medians of device events. Profiling runs separately for three repetitions with CANN PipeUtilization. The average numbers of selected pages per query were 1.19 and 2.37.
+
+| Revision and block | Forward ms | Backward ms | Batched matrix calls | MAC time µs | Cube utilization inside matrix calls |
+|---|---:|---:|---:|---:|---:|
+| 2d218b1 lower | 1.946 | 2.979 | 2 | 17.52 | 92.68% |
+| 2d218b1 upper | 2.457 | 3.169 | 0 | 0 | — |
+| New lower | 0.801 | 0.804 | 6 | 54.33 | 85.25% |
+| New upper | 0.831 | 0.847 | 6 | 54.28 | 89.52% |
+
+The sum of the four reader intervals fell from **10.55 to 3.28 ms** (3.21×). The sum of CANN `aic_mac_time(us)` over BatchMatMulV2 calls grew from 17.52 to 108.62 µs. More of the reader runs on matrix units. Within the matrix calls themselves, duration-weighted `cube_utilization(%)` fell slightly. These counters describe the profiled matrix kernels only.
+
+The first probe ran the new code on card 0 and the previous code on card 1. Reversing the cards gave 10.54 ms for the previous reader and 3.37 ms for the new reader (3.13×).
+
+The isolated reader accounts for part of the end-to-end change. Other changes group the token-state scans and their gradients, write statistics, alignment, projections and residual injection. Two levels of bitmaps skip empty groups of addresses while keeping the original candidate ordinals. The gate projection pads its three input features with zeros to align loads and retains the three-way softmax. During exploration, the confidence gradient uses one normalizer over all 112 or 160 slots, including a partial final vector tile. The 8k path still materializes the resident Ledger mask. Long-sequence host replay and SSD decoding use separate implementations.
+
+### From scratch on the first PG19 shard
+
+Both arms started from random initialization (seed 3501) and followed the first 2,048 updates of the 40,960-step schedule. Each saw 16,777,216 input tokens. The rolling token digests agreed at each logged step. We swapped cards for a second run with the same seed. The table pools elapsed training time across the two placements. Timing includes the first update and synchronizes at logging intervals. Validation and checkpoint I/O are timed separately.
+
+| Updates | Folio candidates | Folio tok/s | Full12 tok/s | Folio vs Full12 |
+|---|---:|---:|---:|---:|
+| 1–500 | 160 | 146,655 | 171,259 | -14.37% |
+| 501–1,250 | 112 | 164,527 | 186,227 | -11.65% |
+| 1,251–2,048 | 64 | 195,115 | 186,264 | +4.75% |
+| 1–2,048 | All | 169,849 | 182,350 | -6.86% |
+
+Training averaged **98.78 s for Folio and 92.01 s for Full12**. Wider exploration cost 8.36 s more than Full12. The following 798 steps recovered 1.59 s. The highest tensor allocations over the training process, including exploration and evaluation, were 4,056 MiB and 2,395 MiB respectively. These comparisons cover the first shard of the schedule.
+
+The log records two intermediate builds for attribution. With the new reader and the previous wide exploration path, Folio took 116.15 s (`long4`). The extended address enumerator and aligned gate projection reduced that to 102.23 s (`long5`). The two final runs (`long6` and `long7`) also use the fused wide confidence gradient. The intermediate builds each used one placement.
+
+### Numerical agreement
+
+At identical weights, all **13,761,720** page-slot values matched the reference. Each case checks four slots at every lower query and at the first 8,191 upper queries. Standard mode used 96 rows. Each exploration level used the first 48 rows. All three modes also used six inputs with constant, periodic, unique or random token IDs. The gradient comparison concatenates every active parameter gradient.
+
+| Candidates | Cases | Max absolute loss change | Min gradient cosine | Max relative gradient error |
+|---:|---:|---:|---:|---:|
+| 64 | 102 | 1.72e-5 | 0.9999960 | 0.2861% |
+| 112 | 54 | 1.10e-5 | 0.9999962 | 0.2752% |
+| 160 | 54 | 1.34e-5 | 0.9999962 | 0.2771% |
+
+Both reader outputs matched the differentiable reference on the selected pages, local-only input, shared pages and partial pages at the window boundary in both blocks. The largest relative gradient error among these checks was 0.2963% for a BF16 key gradient. Additional tests checked 17,825,792 exploration slots including duplicates and sign ties. The wide ranking tests exercised full lists, holes, tail-only hits and repeated anchors. All chosen IDs and confidence values matched.
+
+After integrating the wide backward path, we reran 16 standard PG19 rows and all six standard stress inputs on 6b594c3 (`final64`). These 22 repeat cases changed zero slots and had a minimum gradient cosine of 0.9999963. The eight repeated ranking checks (`finalrank`) matched every confidence value and had a maximum relative gradient error below 9e-7. The primary counts above exclude these repeats.
+
+### Reproduction
+
+Build the Ascend runtime and install the released training assets first. Rebuild both shared libraries for each revision. Use a fresh output folder for each pair of scratch runs and a fresh directory for each profiler invocation.
+
+```bash
+cd runtime
+source env.sh
+bash kernels/ascend/train/build.sh
+python -m kernels.ascend.train.bench 0 folio tiled 192
+python -m kernels.ascend.train.bench 1 full tiled 192
+python -m kernels.ascend.train.probe_reader 0 --profile /tmp/folio-reader-0
+python -m kernels.ascend.train.probe_reader 1 --check
+python -m kernels.ascend.train.verify 0 candidates
+python -m kernels.ascend.train.verify 0 exploration
+python -m kernels.ascend.train.verify 0 rank
+python -m kernels.ascend.train.verify 1 full tiled 8
+python -m kernels.ascend.train.verify 0 folio tiled 96
+for level in 0 1 2; do
+    if [ "$level" != 0 ]; then
+        python -m kernels.ascend.train.verify 1 folio tiled 48 "$level"
+    fi
+    python -m kernels.ascend.train.verify 1 folio tiled 6 "$level" stress
+done
+torchrun --standalone --nproc-per-node=2 --module kernels.ascend.train.parallel folio tiled 192
+torchrun --standalone --nproc-per-node=2 --module kernels.ascend.train.parallel full tiled 192
+FOLIO_FAST_TRAIN=3 python block60/lm60.py 0 u4 reader-run fresh 2048
+FOLIO_FAST_TRAIN=3 python block60/lm60.py 1 full12 reader-run fresh 2048
+```
+
+For the simultaneous single-card runs we pinned each process to 16 separate CPU cores. The two-rank run used the combined set of 32 cores. For the earlier reader profile, copy only `probe_reader.py` into the 2d218b1 training package before running it. In the [JSONL](validation/train-910b3-reader.jsonl), `r4` identifies the three-arm crossover, `f6` the repeat and `probe` the isolated reader. The suffix `orig` identifies the older reader. The first crossover and 102 standard validation cases predate changes to the wider exploration path. The 384-step crossover and all 108 wide validation cases use the final training kernels. The parallel-run loss and gradient arrays include four warmups. The step times and communication times exclude them.
+
+## Earlier 8k training with fused indexing (2d218b1)
+
+The `tiled` path at 2d218b1 reached **138,765 input tokens/s per card** on Ascend 910B3. It keeps the two-block architecture, Split Horizon coefficients, 32k vocabulary, all 8,191 next-token targets and the original training schedule. It runs on the accelerator throughout the step. The long host-replay and SSD decode paths use separate kernels.
 
 [Raw timings and checks](validation/train-910b3-index.jsonl) · [Address selection](../runtime/kernels/ascend/train/address.py) · [State statistics](../runtime/kernels/ascend/train/moments.cpp) · [Sparse matching](../runtime/kernels/ascend/train/match.cpp)
 
@@ -58,7 +163,7 @@ Training time fell from 160.378 s to 148.802 s. Both runs reached a process-wide
 | Queued layers | 4429.99 | 317.14 | 177.61 | 147.22 | 110.89 |
 | Fused indexing | 4430.05 | 317.04 | 176.77 | 146.94 | 110.05 |
 
-### Run the current version
+### Run the 2d218b1 version
 
 After the initial Ascend build, rebuild both the queue and the device kernels when changing revisions. For the earlier arm use the training code at commit `3a1b3d1`. Each arm runs in a fresh process. The two-card command runs separately.
 

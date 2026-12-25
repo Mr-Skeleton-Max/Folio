@@ -13,7 +13,7 @@ The two-block Folio model shares the published 156-tensor state dictionary acros
 | Ledger attention | [split horizon](../block44/rotate44.py), CANN | [Compacted SDPA](training.py) | [Compacted SDPA](training.py) |
 | Candidate lookup | [routing](ascend/routing) | [Sorted buckets](route.py) | [Sorted buckets](route.py) |
 | Candidate dot products and gradients | [matching](ascend/matching) | [CUDA](cuda/matching.cu) | [Metal](mps/matching.metal) |
-| Sliding window and joint reader | [window](ascend/window), [stack](ascend/stack), [prefill](ascend/reader), [decode](ascend/decode) | [CUDA forward and backward](cuda/reader.cu) | [Metal forward and backward](mps/reader.metal) |
+| Sliding window and joint reader | [window](ascend/window), [stack](ascend/stack), [8k forward](ascend/train/matrix_reader.cpp), [8k gradient](ascend/train/matrix_grad.cpp), [prefill](ascend/reader), [decode](ascend/decode) | [CUDA forward and backward](cuda/reader.cu) | [Metal forward and backward](mps/reader.metal) |
 | On-device gradient updates | [8k LM training](ascend/train/deep.py), [layer queue](ascend/train/queued.py), [mixed](../block52/train52.py) | [CUDA Graph and fused AdamW](update.py) | [AdamW](update.py) |
 | Dense training loss | [Ascend C](ascend/train/folio_train.cpp) | [CUDA](cuda/loss.cu) | [Metal](mps/loss.metal) |
 | Long training with host-memory replay | [engine](../block57/engine57.py), [fused updates](ascend/train/stream.py), [backward](ascend/backward), [DMA](ascend/replay) | Resident training only | Resident training only |
@@ -121,6 +121,10 @@ From runtime with CANN loaded, run `source env.sh` and `bash build.sh ascend`. T
 |---|---|
 | 8k language pilot, from scratch | `FOLIO_FAST_TRAIN=3 python block60/lm60.py 0 u4 pilot-tiled pilot` |
 | 8k training, mixed weights | `python -m kernels.ascend.train.bench 0 folio tiled 64` |
+| 8k fused Full12 control | `python -m kernels.ascend.train.bench 0 full tiled 64` |
+| Compare both reader outputs and gradients | `python -m kernels.ascend.train.probe_reader 0 --check` |
+| Reader timings and CANN Cube counters | `python -m kernels.ascend.train.probe_reader 0 --profile /tmp/folio-reader-run` |
+| Check exploration addresses and ranking | `python -m kernels.ascend.train.verify 0 exploration && python -m kernels.ascend.train.verify 0 rank` |
 | Check 64k replay against the reference | `python -m kernels.ascend.train.stream 0 folio check 64 2` |
 | Fused replay at 1M | `python -m kernels.ascend.train.stream 0 folio deep 1024 4` |
 | Published SSD speed intervals, 8k to 1M | `python kernels/ascend/ssd/measure_scan.py 0 1024` |
@@ -129,5 +133,7 @@ From runtime with CANN loaded, run `source env.sh` and `bash build.sh ascend`. T
 | Full device-resident index control | `python kernels/ascend/resident/measure70.py` |
 | Compact device directory control | `python kernels/ascend/directory/measure71.py 1024` |
 | 128k precision controls | `python kernels/ascend/codec/check73.py 0 0-16 1-8 1-4` |
+
+Use a new directory for each reader profile. The [8k training results](../../docs/ascend-training.md) separate the 64-slot budget from the first 1,250 updates with wider candidate lists.
 
 Build the last three controls with `bash build.sh ascend experiments`. The first two controls in that set use device 0. Their index layouts differ from the SSD path used for the main results.
