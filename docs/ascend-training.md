@@ -1,5 +1,41 @@
 # Training Folio on Ascend 910B3
 
+## Folio and fused full attention from 8k to 1M
+
+At 1M, Folio averages 8.76 seconds per training step and Full12 averages 393.26 seconds. The resulting 44.87× ratio compares end-to-end training on a single 910B3.
+
+| Context | Folio tokens/s | Full attention tokens/s | Folio / Full |
+|---|---:|---:|---:|
+| 8k | 187,818 | 184,408 | 1.02× |
+| 32k | 182,639 | 79,292 | 2.30× |
+| 64k | 145,754 | 44,594 | 3.27× |
+| 128k | 137,826 | 23,371 | 5.90× |
+| 256k | 134,926 | 11,121 | 12.13× |
+| 512k | 129,723 | 5,420 | 23.94× |
+| 768k | 125,373 | 3,629 | 34.55× |
+| 1M | 119,635 | 2,666 | 44.87× |
+
+[Recompute the table](validation/training_curve.py) with `python3 docs/validation/training_curve.py` from the repository root. Add `--plot` with Matplotlib installed to regenerate the figure. Each rate divides total input tokens by total elapsed time, including the forward pass, loss, backward pass, gradient clipping, AdamW and device synchronization.
+
+- **8k.** The [resident runs](validation/train-910b3-reader.jsonl) pool two independent devices per model, each with 384 timed PG19 updates after four warmups. The separate synchronous two-device benchmark reports aggregate throughput.
+- **32k through 1M.** Each length starts from the released mixed checkpoints. The [new Folio sweep](validation/train-910b3-curve.jsonl) matches the device ordinal and all four input hashes of the recorded Full12 run, including the warmup. Each model trains on three timed sequences after warmup. The sequences begin at rows 1,152, 1,280 and 1,408 of `train.bin`. Each step supervises every next-token target and makes one optimizer update. The runs were recorded separately on Ascend 910B3.
+- **Full12.** All 12 layers use [CANN fused causal attention and its gradient](../runtime/block74/flash74.py). At 32k–128k, the [optimized dense path](validation/train-910b3-deep.jsonl) also fuses projections and uses the tiled loss. At 256k–1M, the [paper measurements](../paper/data/74_steps.csv) use 8,192-query tiles. At 512k and above, [Full12 replays the surrounding layer operations](../runtime/block74/full74.py) while retaining attention outputs and softmax statistics for backward.
+- **Folio.** The direct path has an 11 GiB device history budget. The [longer two-board endpoint study](#cross-tile-state-and-history-layout) pools 80 timed steps at 32k and 16 at 1M. Its rates use more inputs than the three-step matched comparison here.
+
+To repeat the long-sequence comparison, follow the [environment setup](reproduce.md#environment) and run from `runtime`. The two device ordinals match the archived baseline. Omit step 0 from each group.
+
+```bash
+for k in 32 64 128 256 512 768; do
+    python -m kernels.ascend.train.stream 0 folio direct "$k" 4 11264
+done
+python -m kernels.ascend.train.stream 1 folio direct 1024 4 11264
+for k in 32 64 128; do
+    python -m kernels.ascend.train.stream 0 full deep "$k" 4
+done
+python block74/full74.py 0 256 512 768
+python block74/full74.py 1 1024
+```
+
 ## 8k training with matrix-based sparse readers
 
 At the standard 64-candidate budget per query per block, two-block Folio and fused Full12 reach similar training throughput on Ascend 910B3. In the first crossover Folio ran at **189,745 input tokens/s**, up **39.3%** from the previous Folio implementation. Full12 reached **185,658 tokens/s**. The first 1,250 steps from scratch use wider candidate lists. We report those phases separately below.

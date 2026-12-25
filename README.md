@@ -15,20 +15,28 @@ How much history must a model read to generate one token? Folio stores the index
 
 ## Ascend training update
 
-The [optimized training kernels](runtime/kernels/ascend/train) run a **1,048,576-token training step at 118,855 input tokens/s** on one Ascend 910B3, with **20.37 GiB** of peak device tensor memory. The model processes one continuous sequence in 32 tiles. Gradients cross tile boundaries, and all 1,048,575 next-token targets contribute to one AdamW update.
+At 8k, Folio and fused full attention train at similar speeds. At **1,048,576 tokens**, Folio processes **119,635 tokens/s** on one Ascend 910B3, **44.87×** the throughput of 12-layer full attention. Each update covers one continuous sequence and all 1,048,575 next-token targets.
 
-| Sequence per device | Execution | Folio tokens/s | Full attention tokens/s |
-|---|---|---:|---:|
-| 8k | One device, resident training | 187,818 | 184,408 |
-| 8k | Two devices, synchronous data parallel, aggregate | 358,432 | 344,821 |
-| 32k | One device, continuous training | 181,014 | — |
-| 1M | One device, continuous training with host replay | 118,855 | — |
+![Training throughput on one Ascend 910B3 from 8k to 1M tokens](docs/validation/train-910b3-curve.png)
 
-These are complete training steps for the released two-block Folio (16.58M parameters) at 64 candidates per query per block. The 8k comparison uses fused causal attention in all 12 baseline layers. The longer runs measure Folio's scaling from 32k to 1M, where it retains **65.66%** of its 32k throughput. Single-device rates pool independent runs on two boards. The 1M run uses an 11 GiB device history budget and 6,944 MiB of host checkpoints.
+| Context | Folio tokens/s | Full attention tokens/s | Folio / Full |
+|---|---:|---:|---:|
+| 8k | 187,818 | 184,408 | 1.02× |
+| 32k | 182,639 | 79,292 | 2.30× |
+| 64k | 145,754 | 44,594 | 3.27× |
+| 128k | 137,826 | 23,371 | 5.90× |
+| 256k | 134,926 | 11,121 | 12.13× |
+| 512k | 129,723 | 5,420 | 23.94× |
+| 768k | 125,373 | 3,629 | 34.55× |
+| 1M | 119,635 | 2,666 | 44.87× |
+
+The [optimized kernels](runtime/kernels/ascend/train) train the released two-block Folio (16.58M parameters, 64 candidates per query per block). Full12 (16.65M) uses [fused causal attention and its gradient](runtime/block74/flash74.py) in every layer. Timings include loss, backward, clipping, AdamW and device synchronization. The 8k rates pool independent single-device runs. From 32k to 1M, each point pairs three timed updates with archived Full12 measurements on identical inputs after one warmup.
+
+At 1M, Folio propagates gradients across 32 tiles using **20.37 GiB** of peak device tensor memory and 6,944 MiB of host checkpoints. A [longer run across two boards](docs/ascend-training.md#cross-tile-state-and-history-layout) averaged 118,855 tokens/s per device at 1M, retaining 65.66% of the 32k rate. With synchronous data parallelism at 8k, two boards delivered **358,432 tokens/s** for Folio and **344,821** for Full12 in aggregate.
 
 The [sparse reader](runtime/kernels/ascend/train/matrix_reader.cpp) and [its backward pass](runtime/kernels/ascend/train/matrix_grad.cpp) use Ascend matrix units. For long sequences, [Ledger attention](runtime/kernels/ascend/backward/ledger57.cpp) reads historical keys and values directly, while [the replay engine](runtime/kernels/ascend/train/stream_matrix.py) reuses attention outputs and propagates state gradients across tiles.
 
-[Benchmark commands](#ascend-910b) · [Training protocol and numerical checks](docs/ascend-training.md) · [8k measurements](docs/validation/train-910b3-reader.jsonl) · [32k and 1M measurements](docs/validation/train-910b3-carry.jsonl)
+[Benchmark commands](#ascend-910b) · [Matched runs and raw data](docs/ascend-training.md#folio-and-fused-full-attention-from-8k-to-1m) · [Rebuild the comparison](docs/validation/training_curve.py) · [Numerical checks](docs/ascend-training.md#numerical-agreement)
 
 ## Paper results (v1)
 
@@ -86,7 +94,7 @@ bash build.sh
 python evaluate.py 0
 ```
 
-Run the benchmarks below from the same shell. The first two commands time full 8k updates on device 0. The last two use a device history budget of 11,264 MiB and include one warmup step each.
+Run the benchmarks below from the same shell. The first two commands time full 8k updates on device 0. The last two repeat the longer Folio endpoint runs with an 11 GiB history budget. For the matched curve, use the [three-step comparison commands](docs/ascend-training.md#folio-and-fused-full-attention-from-8k-to-1m).
 
 ```bash
 python -m kernels.ascend.train.bench 0 folio tiled 384
