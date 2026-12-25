@@ -105,6 +105,28 @@ FOLIO_FAST_TRAIN=3 python block60/lm60.py 1 full12 reader-run fresh 2048
 
 For the simultaneous single-card runs we pinned each process to 16 separate CPU cores. The two-rank run used the combined set of 32 cores. For the earlier reader profile, copy only `probe_reader.py` into the 2d218b1 training package before running it. In the [JSONL](validation/train-910b3-reader.jsonl), `r4` identifies the three-arm crossover, `f6` the repeat and `probe` the isolated reader. The suffix `orig` identifies the older reader. The first crossover and 102 standard validation cases predate changes to the wider exploration path. The 384-step crossover and all 108 wide validation cases use the final training kernels. The parallel-run loss and gradient arrays include four warmups. The step times and communication times exclude them.
 
+### Why 8k and 32k differ
+
+The 8k resident and 32k streaming benchmarks use different implementations. A [matched crossover](validation/train-910b3-engine-gap.jsonl) measures both on the same inputs at 8k. On the streaming engine, a single 32k tile runs faster per token than a single 8k tile. Giving the streaming engine 32k tokens amortizes fixed work over four times as many input tokens.
+
+| Engine and activation policy | Length | Input tok/s | Wall ms/update | Saved to host MiB/update | Peak allocated MiB |
+|---|---:|---:|---:|---:|---:|
+| Specialized resident (`tiled`) | 8k | 190,727 | 42.95 | 0 | 1,862 |
+| Stream, keep activations (`keep`) | 8k | 45,695 | 179.28 | 0 | 1,238 |
+| Stream, standard offload (`bank`) | 8k | 45,052 | 181.83 | 36 | 1,240 |
+| Stream, standard offload (`bank`) | 32k | 65,971 | 496.70 | 2,134 | 3,782 |
+| Stream, keep activations (`keep`) | 32k | 85,897 | 381.48 | 0 | 4,358 |
+
+Both boards ran 4 warmups and 12 timed updates per case, with opposite case orders. Each case reset the mixed weights and AdamW at 1e-5. For step i starting at zero, the input begins at row 1024 + 128i in train.bin. The 8k case uses the first of four consecutive rows and 32k attends across all four. Each update supervises all but the first token. The two lengths use the same starting positions. The comparisons at each length use identical token IDs. The table reports pooled single-card throughput and maximum timed allocation.
+
+Each stream run used a single tile the size of the input and an 8 GiB history budget. No prefix replay or device history allocation is needed for one tile. The final tile still uses projection and feed-forward recomputation, host routing and the saved-activation scheduler. The standard policy stages saved tensors starting at 16 MiB. Raising that threshold to 16 GiB isolates the cost of activation offload while retaining the same replay computation. Saved MiB counts the tensors staged to host, excluding return transfers and routing metadata.
+
+In separate single-step profiles at 8k, the resident path had 3,171 host operator records and the streaming path with activations retained had 13,209. The latter builds masks and gathers K/V for 512-query groups, transfers discrete routes through the host and dispatches more of the model as individual operations. The specialized path groups launches, builds addresses directly on the device and uses the matrix sparse reader. Host operator records include nested calls. Profiled times are excluded from the throughput table.
+
+A second, single-board diagnostic kept all activations on the device. At 32k the stream engine reached 87,146 tokens/s. Retaining QKV projections raised this to 91,836. Also retaining feed-forward intermediates raised it to 93,241. Bypassing the saved-tensor hooks then reached 95,849 at 6,576 MiB. At 8k the same progression gave 47,975, 48,539, 48,386 and 55,536 tokens/s. The ablations are cumulative and timed in fixed order. They are throughput diagnostics on card 0 at 8k and card 1 at 32k. The released engine settings remain unchanged.
+
+For length scaling within the standard streaming policy, the 1M endpoint below retains 87.0% of its matched 32k baseline. As a separate comparison across implementations, 57,071 at 1M is 29.9% of the specialized 8k rate above.
+
 ### Long training with a capped device cache
 
 The two-block model retains **87.0%** of its 32k training rate at 1,048,576 tokens with an 8 GiB replay cache budget. It processes 57,071 tokens/s per board at 1M, up 45.1% from the previous endpoint rerun. The 32k rate also rises, from 63,577 to 65,567 tokens/s. The 1M peak tensor allocation increases from 8.73 to 15.99 GiB. The budget covers cached history and its gradients. Activations, temporary buffers and model state occupy additional space.
