@@ -73,6 +73,6 @@ def submit(op, *args):
     ptrs = (C.c_void_p * (len(args) + 1))(
         *(x.data_ptr() for x in args), workspace.data_ptr()
     )
-    fn = _kernels(op)
+    fn = _kernels(op & 1 if 14 <= op <= 21 else op)
     if _dispatch()(ptrs, len(ptrs), op, fn, len(fn)):
         raise RuntimeError(f"8k group {op} submission failed")

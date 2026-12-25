@@ -6,6 +6,7 @@ import sys
 import numpy as np
 import torch
 import torch.nn.functional as F
+
 from stack import setup
 
 from .bench import model
@@ -248,7 +249,65 @@ def check_rank(card):
             assert max(errors) < 2e-5 and same and torch.equal(scores, confidence)
 
 
+def check_seams(card):
+    """Use exact integer-valued BF16 gradients to expose any misplaced halo."""
+    from variants import rows
+
+    from .native import launch, window
+
+    setup(card)
+    n = 32768
+    rng = torch.Generator().manual_seed(3501)
+    x = torch.randint(-8, 9, (1, n + 7, 32), generator=rng).bfloat16()
+    a = x.npu().requires_grad_()
+    y = window(a, 8)
+    assert torch.equal(y.cpu(), x.unfold(1, 8, 1).transpose(2, 3))
+    dy = torch.randint(-8, 9, y.shape, generator=rng).bfloat16()
+    y.backward(dy.npu())
+    dx = torch.zeros_like(x)
+    for j in range(8):
+        dx[:, j : j + n] += dy[:, :, j]
+    assert torch.equal(a.grad.cpu(), dx)
+    print(
+        json.dumps(
+            {"case": "taps", "values": dx.numel(), "halo": 7 * 32, "exact": True}
+        ),
+        flush=True,
+    )
+
+    # Exercise quotas spanning all four query groups and duplicate hits.
+    for period in (1, 777, 8192, 32768):
+        j = np.arange(n, dtype=np.int32)
+        wr = np.stack((j % period, j % min(16384, period), j % min(16384, period)), -1)
+        queue = np.zeros(81920 * 49 + 16384 * 17, np.int32)
+        ref = np.empty((n, 64), np.int32)
+        assert rows()(wr.ctypes.data, queue.ctypes.data, ref.ctypes.data, 0, n) == 0
+        b = torch.from_numpy(wr[:, :2].T.copy()).float().npu()
+        q = torch.zeros(n, 8)
+        q[:, :3] = torch.from_numpy(np.stack((wr[:, 0], wr[:, 2], j), -1))
+        q = q.npu()
+        ids = b.new_empty((1, n, 64))
+        for step in (4, 3, 2, 1):
+            launch("u4_route", (b, q, ids), n, step)
+        changes = int(np.count_nonzero(ids[0].cpu().numpy() != ref))
+        print(
+            json.dumps(
+                {
+                    "case": "route",
+                    "period": period,
+                    "slots": ref.size,
+                    "changes": changes,
+                }
+            ),
+            flush=True,
+        )
+        assert not changes
+
+
 if __name__ == "__main__":
+    if sys.argv[2] == "seams":
+        check_seams(int(sys.argv[1]))
+        sys.exit(0)
     if sys.argv[2] == "rank":
         check_rank(int(sys.argv[1]))
         sys.exit(0)

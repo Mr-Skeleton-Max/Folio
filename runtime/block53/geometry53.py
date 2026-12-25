@@ -148,7 +148,14 @@ def scan(tape, first, hist):
             prev[take],
         )
     order, undo, ok, take, oldids = tape.common["order"]
-    v = hist[0].index_select(0, order)
+    matrix = getattr(tape, "matrix_replay", False)
+    if matrix:
+        from kernels.ascend.train.state import _Order, _write
+        from kernels.ascend.train.stream_matrix import Inclusive as FastScan
+
+        v = _Order.apply(hist[0], order, undo)
+    else:
+        v = hist[0].index_select(0, order)
     init = v.new_zeros((n, 480))
     if len(take):
         init = init.index_copy(
@@ -159,15 +166,26 @@ def scan(tape, first, hist):
 
     def prior(rate, previous):
         a = 1 - rate
-        y = Inclusive.apply(
-            a * ok, rate * v[:, None] + a * previous, (n - 1).bit_length()
+        b = rate * v[:, None] + a * previous
+        y = (
+            FastScan.apply(a * ok, b)
+            if matrix
+            else Inclusive.apply(a * ok, b, (n - 1).bit_length())
         )
         before = F.pad(y[:-1], (0, 0, 0, 0, 1, 0)) * ok + previous
         return before, y
 
     init = init.view(n, 5, 96)
     m, mout = prior(first.rate(), init[:, :4])
-    trace, tout = prior(first.write(v, m), init[:, 4:])
+    trace, tout = prior(
+        _write(first, v, m) if matrix else first.write(v, m), init[:, 4:]
+    )
+    if matrix:
+        if s + n < tape.length:
+            tape.put("state", _Order.apply(torch.cat((mout, tout), 1), undo, order))
+        return F.normalize(
+            _Order.apply(trace[:, 0], undo, order)[None], dim=-1, eps=1e-5
+        )
     tape.put("state", torch.cat((mout, tout), 1).index_select(0, undo))
     return F.normalize(trace[:, 0].index_select(0, undo)[None], dim=-1, eps=1e-5)
 

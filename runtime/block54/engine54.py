@@ -111,10 +111,13 @@ def train(net, x, c, policy, tail_only=False):
         b.key += ("fused_replay",)
     if getattr(net, "replay_bank_bytes", None) is not None:
         b.key += ("stream_rank",)
+    matrix = getattr(net, "matrix_replay", False)
+    if matrix:
+        b.key += ("matrix_replay",)
     loss = 0.0
     inputs = []
     for s in range(first, len(x), c):
-        spill = s + c * keep < len(x)
+        spill = s + c * keep < len(x) and not matrix
         b.active = spill
         hooks = (
             torch.autograd.graph.saved_tensors_hooks(b.pack, b.unpack)
@@ -136,6 +139,8 @@ def train(net, x, c, policy, tail_only=False):
         loss.backward()
     b.finish()
     total = float(loss)
+    if matrix and not first:
+        tape.routes = {k: v.cpu().numpy() for k, v in tape.routes.items()}
     if len(schedule) > 32:
         schedule.clear()
     schedule[b.key] = b.actual
@@ -144,11 +149,19 @@ def train(net, x, c, policy, tail_only=False):
     )
     del tape.bus, b, z, loss
     if first:
+        terms = []
         for s in range(first - c, -1, -c):
             z, scale = segment(tape, net, s, True, tail_only)
             tape.back(z, scale)
-            total += float(z) * scale
+            if matrix:
+                terms.append((z.detach(), scale))
+            else:
+                total += float(z) * scale
             del z
+        # Wait once for the entire reverse sweep. Gradient dependencies
+        # remain ordered by the training stream and host merge events.
+        for z, scale in terms:
+            total += float(z) * scale
     else:
         tape.states.clear()
         tape.common.clear()

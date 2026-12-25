@@ -105,7 +105,7 @@ FOLIO_FAST_TRAIN=3 python block60/lm60.py 1 full12 reader-run fresh 2048
 
 For the simultaneous single-card runs we pinned each process to 16 separate CPU cores. The two-rank run used the combined set of 32 cores. For the earlier reader profile, copy only `probe_reader.py` into the 2d218b1 training package before running it. In the [JSONL](validation/train-910b3-reader.jsonl), `r4` identifies the three-arm crossover, `f6` the repeat and `probe` the isolated reader. The suffix `orig` identifies the older reader. The first crossover and 102 standard validation cases predate changes to the wider exploration path. The 384-step crossover and all 108 wide validation cases use the final training kernels. The parallel-run loss and gradient arrays include four warmups. The step times and communication times exclude them.
 
-### Why 8k and 32k differ
+### Why 8k and 32k differed in the original streaming benchmark
 
 The 8k resident and 32k streaming benchmarks use different implementations. A [matched crossover](validation/train-910b3-engine-gap.jsonl) measures both on the same inputs at 8k. On the streaming engine, a single 32k tile runs faster per token than a single 8k tile. Giving the streaming engine 32k tokens amortizes fixed work over four times as many input tokens.
 
@@ -126,6 +126,49 @@ In separate single-step profiles at 8k, the resident path had 3,171 host operato
 A second, single-board diagnostic kept all activations on the device. At 32k the stream engine reached 87,146 tokens/s. Retaining QKV projections raised this to 91,836. Also retaining feed-forward intermediates raised it to 93,241. Bypassing the saved-tensor hooks then reached 95,849 at 6,576 MiB. At 8k the same progression gave 47,975, 48,539, 48,386 and 55,536 tokens/s. The ablations are cumulative and timed in fixed order. They are throughput diagnostics on card 0 at 8k and card 1 at 32k. The released engine settings remain unchanged.
 
 For length scaling within the standard streaming policy, the 1M endpoint below retains 87.0% of its matched 32k baseline. As a separate comparison across implementations, 57,071 at 1M is 29.9% of the specialized 8k rate above.
+
+### Matrix readers over continuous sequences
+
+The `matrix` training path reaches **126,396 tokens/s at 32k** and **74,194 at 1M** per 910B3. Both lengths use one uninterrupted sequence and one gradient update. The 1M rate is 58.7% of 32k, 77.1% of 64k and 38.9% of the specialized 8k measurement above. The earlier `bank` path retained 87.0% against a slower 32k baseline. All three paths remain available.
+
+[Step records and checks](validation/train-910b3-matrix.jsonl) · [Matrix reader and routing](../runtime/kernels/ascend/train/stream_matrix.py) · [Previous measurements](validation/train-910b3-banks.jsonl)
+
+![Single-card training rate and peak allocated memory by length](validation/train-910b3-matrix.png)
+
+| Length | Previous tok/s | Matrix tok/s | Speedup | Relative to 32k | Previous peak GiB | Matrix peak GiB |
+|---|---:|---:|---:|---:|---:|---:|
+| 32k | 65,567 | 126,396 | 1.93× | 100.0% | 3.53 | 6.55 |
+| 64k | 66,842 | 96,272 | 1.44× | 76.2% | 4.79 | 7.23 |
+| 128k | 66,230 | 89,314 | 1.35× | 70.7% | 5.98 | 8.30 |
+| 256k | 65,432 | 84,404 | 1.29× | 66.8% | 8.05 | 10.17 |
+| 512k | 62,805 | 79,356 | 1.26× | 62.8% | 10.76 | 13.29 |
+| 768k | 60,515 | 75,920 | 1.25× | 60.1% | 13.49 | 16.08 |
+| 1M | 57,071 | 74,194 | 1.30× | 58.7% | 15.99 | 18.73 |
+
+**What changes at 64k.** One 32k tile fits in the active graph. Its four groups of 8,192 queries share one KV bank and one causal address space. The NPU visits the four address slabs newest first, preserving duplicate holes and both candidate quotas. At 64k and above, the host maintains the ordinal queues across tiles. Earlier tiles run a checkpoint pass, then replay in reverse to propagate gradients from later reads. The replay uses the saved Ledger attention output and softmax statistics. The final tile retains its activations. A separate 1M probe measured 4.85 s for the 31 prefix passes, 0.42 s for the final tile and 9.45 s for prefix replay and backward, averaged over two updates after warmup. These intervals include synchronization at phase boundaries and exclude clipping and the optimizer. On the six uninstrumented 1M updates, total device-synchronized wall time averaged 14.13 s. Host gradient merging took 45 ms on average, including work overlapped with device execution. Explicit waits for that merge averaged 0.76 ms.
+
+**Gradient path.** The reader carries absolute distances separately from compact KV row offsets. All four query groups add local and remote KV gradients into the same FP32 allocation before the BF16 cast. The local filters preserve seven rows, the attention window preserves 64, and the state scan imports the previous occurrence of each active token. The scan performs five doubling stages per launch. The two modules keep their continuous residual connection, and each tile except the last predicts the first token of the next tile.
+
+**Protocol.** Both boards repeated the 32k and 1M endpoints in opposite order. Card 0 reached 126,404 and 73,428 tokens/s at these endpoints, and card 1 reached 126,388 and 74,976. The table divides total input tokens by summed synchronized wall time. Each length starts from the released mixed weights with fresh optimizer state in a shared process per board. Discard step zero of each run. Each endpoint has five timed updates per board at 32k and three per board at 1M. Card 0 measured 64k through 256k, card 1 measured 512k and 768k, with three timed updates each. All timed input digests match the earlier `bank` runs at the corresponding lengths and steps. Wall time covers gradient clearing, transfers, forward, backward, clipping and AdamW. Peak is the largest live tensor allocation during timed steps. The 8 GiB cap covers device history and its gradients only.
+
+Reducing the cap to 5.25 GiB on card 1 gave 68,290 tokens/s at 16.09 GiB peak, compared with 74,976 at 18.73 GiB on the same board at 8 GiB.
+
+**Checks.** At fixed weights the streamed `deep` reference and `matrix` agreed on 10,747,904 page slots across three 32k inputs, one 64k input with the device history budget set to zero, one 128k input and one 1M input. The largest absolute loss change was 4.8e-07, minimum gradient cosine 0.9999991 and maximum relative gradient error 0.122%. Separate tests matched all 1,048,800 local-filter gradient elements for integer-valued BF16 inputs and all 8,388,608 candidate slots across four repetition patterns. Eight 8k regression inputs also preserved every selected page.
+
+```bash
+# From runtime, with the released training assets installed
+source env.sh
+bash kernels/ascend/train/build.sh
+python -m kernels.ascend.train.verify 0 seams
+python -m kernels.ascend.train.verify 1 folio tiled 8
+python -m kernels.ascend.train.stream 0 folio check-matrix 32 3
+python -m kernels.ascend.train.stream 0 folio check-matrix 64 1 0
+python -m kernels.ascend.train.stream 0 folio check-matrix 128 1
+python -m kernels.ascend.train.stream 0 folio check-matrix 1024 1
+python -m kernels.ascend.train.stream 0 folio matrix 32 6
+python -m kernels.ascend.train.stream 0 folio matrix 1024 4
+python -m kernels.ascend.train.stream 1 folio matrix 1024 4 5376
+```
 
 ### Long training with a capped device cache
 

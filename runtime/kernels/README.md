@@ -126,13 +126,18 @@ From runtime with CANN loaded, run `source env.sh` and `bash build.sh ascend`. T
 | Reader timings and CANN Cube counters | `python -m kernels.ascend.train.probe_reader 0 --profile /tmp/folio-reader-run` |
 | Check exploration addresses and ranking | `python -m kernels.ascend.train.verify 0 exploration && python -m kernels.ascend.train.verify 0 rank` |
 | Check 64k replay against the reference | `python -m kernels.ascend.train.stream 0 folio check 64 2` |
-| Fused replay at 1M | `python -m kernels.ascend.train.stream 0 folio deep 1024 4` |
+| Check convolution gradients and 32k routing | `python -m kernels.ascend.train.verify 0 seams` |
+| Check matrix replay against the reference | `python -m kernels.ascend.train.stream 0 folio check-matrix 128 1` |
+| Continuous training at 1M, 8 GiB history budget | `python -m kernels.ascend.train.stream 0 folio matrix 1024 4 8192` |
+| Earlier fused replay at 1M | `python -m kernels.ascend.train.stream 0 folio deep 1024 4` |
 | Published SSD speed intervals, 8k to 1M | `python kernels/ascend/ssd/measure_scan.py 0 1024` |
 | Earlier SSD path and free generation | `python block65/serve.py 0 folio free 1024` |
 | Full attention speed | `python block65/serve.py 0 full speed 1024` |
 | Full device-resident index control | `python kernels/ascend/resident/measure70.py` |
 | Compact device directory control | `python kernels/ascend/directory/measure71.py 1024` |
 | 128k precision controls | `python kernels/ascend/codec/check73.py 0 0-16 1-8 1-4` |
+
+The [matrix replay measurements](../../docs/ascend-training.md#matrix-readers-over-continuous-sequences) cover complete updates at 32k through 1M. The optional final argument sets the device history budget in MiB. Model state, temporary buffers and active tile allocations are additional. Use `bank` for the previous activation offload policy.
 
 Use a new directory for each reader profile. The [8k training results](../../docs/ascend-training.md) separate the 64-slot budget from the first 1,250 updates with wider candidate lists.
 

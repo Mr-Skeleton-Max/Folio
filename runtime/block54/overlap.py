@@ -91,9 +91,14 @@ def defer(tape, m, keys, history, ask, candidates):
     return chosen, conf
 
 
-def finish_block(tape, m, h, raw, keys, history, ask):
+def finish_block(tape, m, h, raw, keys, history, ask, embedding=None):
     s, n = tape.s, tape.n
-    if not tape.reverse:
+    matrix = getattr(tape, "matrix_replay", False)
+    if matrix:
+        from kernels.ascend.train import stream_matrix
+
+        encoded = stream_matrix.prepare(tape, m, keys, history, ask)
+    elif not tape.reverse:
         with torch.no_grad():
             quant = (keys[..., -96:] * 256).round().clamp(-127, 127)
             lo = (quant * m.lo).sum(-1)
@@ -108,7 +113,9 @@ def finish_block(tape, m, h, raw, keys, history, ask):
             host.copy_(wr, non_blocking=True)
             ticket = torch.npu.current_stream().record_event()
     for i in range(2, 5):
-        h = m.net.layers[i](h, History(tape, i))
+        layer = m.net.layers[i]
+        layout = History(tape, i)
+        h = stream_matrix.attention(layer, h, layout) if matrix else layer(h, layout)
     layer = m.net.layers[-1]
     if getattr(tape, "fused_replay", False):
         from kernels.ascend.train.projections import READER, project
@@ -120,21 +127,27 @@ def finish_block(tape, m, h, raw, keys, history, ask):
         cs = tape.common["cs"]
         a = Rotate.apply(norm(a, layer.q), cs)
         k = Rotate.apply(norm(k, layer.k), cs).flatten(2)
-    val = F.normalize(m.net.embed(raw)[..., :64].float(), dim=-1).bfloat16()
+    if embedding is None:
+        embedding = m.net.embed(raw)
+    val = F.normalize(embedding[..., :64].float(), dim=-1).bfloat16()
     v = torch.cat((val, v.flatten(2)[..., 64:]), -1)
     kv = torch.cat((k, v), -1)[0]
     tape.put("read", kv)
-    if tape.reverse:
+    if matrix:
+        chosen, conf = stream_matrix.select(tape, m, encoded)
+        if tape.n == tape.length:
+            return stream_matrix.read(m, h, a, kv, chosen, conf, tape)
+    elif tape.reverse:
         candidates = tape.candidates(None)
     else:
         ticket.synchronize()
         candidates = tape.candidates(host)
-    chosen, conf = defer(tape, m, keys, history, ask, candidates)
+    if not matrix:
+        chosen, conf = defer(tape, m, keys, history, ask, candidates)
     if tape.block == 1 and not torch.is_grad_enabled():
         # The terminal reader output has no downstream consumer during the
         # checkpoint pass. Its bank already contains every needed future KV.
         return None
-    q = torch.arange(s, s + n, device=h.device)
     from host53 import pages
 
     if not hasattr(tape, "offsets"):
@@ -144,12 +157,16 @@ def finish_block(tape, m, h, raw, keys, history, ask):
         before = tape.get("read", old)
         kv = torch.cat((before[:64], kv, before[64:]))
     tape.remap = torch.from_numpy(cold).to(h.device, non_blocking=True)
+    if matrix:
+        return stream_matrix.read(m, h, a, kv, chosen, conf, tape)
+    q = torch.arange(s, s + n, device=h.device)
     k, v = kv[None].chunk(2, -1)
     return contiguous_read(m, (h, a, k, v, q), chosen, conf, "joint", tape)
 
 
 def block(tape, m, raw, bridge=None, skip=None):
-    x = m.net.embed(raw).bfloat16()
+    embedding = m.net.embed(raw)
+    x = embedding.bfloat16()
     lex = taps(tape, m, x, "lex")
     keys = m.local_keys(lex)
     phrase = lex if bridge is None else taps(tape, m, bridge, "bridge")
@@ -165,6 +182,20 @@ def block(tape, m, raw, bridge=None, skip=None):
     )
     if skip is not None:
         z = z + skip
-    h = m.net.layers[1](z, History(tape, 1))
+    if getattr(tape, "matrix_replay", False):
+        from kernels.ascend.train.stream_matrix import attention
+
+        h = attention(m.net.layers[1], z, History(tape, 1))
+    else:
+        h = m.net.layers[1](z, History(tape, 1))
     history, ask = align(tape, m, h, hist, mem)
-    return finish_block(tape, m, h, raw, keys, history, ask)
+    return finish_block(
+        tape,
+        m,
+        h,
+        raw,
+        keys,
+        history,
+        ask,
+        embedding if getattr(tape, "matrix_replay", False) else None,
+    )

@@ -20,6 +20,10 @@ def taps(tape, model, x, key):
     r = linear(norm(x, model.unit), model.reduce)
     tape.put(key, r[0, -7:], tail=True)
     r = torch.cat([tape.get(key)[None], r], 1) if tape.s else F.pad(r, (0, 0, 7, 0))
+    if getattr(tape, "matrix_replay", False):
+        from kernels.ascend.train.native import window as tiled_window
+
+        return tiled_window(r.contiguous(), 8).flatten(2)
     return window(r, 8).flatten(2)
 
 
@@ -157,6 +161,7 @@ def block(tape, m, raw, bridge=None, skip=None):
 
 
 def segment(tape, net, s, reverse, last_only):
+    tape.matrix_replay = getattr(net, "matrix_replay", False)
     tape.stream_rank = getattr(net, "replay_bank_bytes", None) is not None
     tape.fused_replay = getattr(net, "fused_replay", False)
     begin(tape, s, reverse)

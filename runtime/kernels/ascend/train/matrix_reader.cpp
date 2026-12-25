@@ -10,7 +10,8 @@ template <class V> __aicore__ inline GlobalTensor<V> tensor(GM_ADDR p) {
 }
 // One 64-token query tile per head. Put each KV tile in its own
 // group and the halo of the following group for the matrix engine.
-__aicore__ inline void run(GM_ADDR a, GM_ADDR b, GM_ADDR c, GM_ADDR p, GM_ADDR r, GM_ADDR s) {
+__aicore__ inline void run(GM_ADDR a, GM_ADDR b, GM_ADDR c, GM_ADDR p, GM_ADDR r, GM_ADDR s,
+                           int tile) {
     auto Q = tensor<BF>(a), K = tensor<BF>(b), V = tensor<BF>(c);
     auto X = tensor<float>(p), Y = tensor<float>(r), Z = tensor<float>(s);
     TPipe pipe;
@@ -20,13 +21,14 @@ __aicore__ inline void run(GM_ADDR a, GM_ADDR b, GM_ADDR c, GM_ADDR p, GM_ADDR r
     auto qb = v2[S].ReinterpretCast<BF>(), kb = qb[S], vb = kb[S];
     for (int j = GetBlockIdx(); j < T / 64 * H; j += GetBlockNum()) {
         const int off = (j / 4) * 64 * 256 + (j % 4) * 64;
+        const int base = tile ? ((tile - 1) * T + 64) * 256 : 0;
         const bool next = j + 4 < T / 64 * 4;
         {
             DataCopy(qb, Q[off], {64, 2, 14, 0});
             DataCopy(qb[S / 2], Q[off + 32], {64, 2, 14, 0});
-            DataCopy(kb, K[off], {64, 2, 14, 0});
-            DataCopy(kb[S / 2], K[off + 32], {64, 2, 14, 0});
-            DataCopy(vb, V[off], {64, 4, 12, 0});
+            DataCopy(kb, K[base + off], {64, 2, 14, 0});
+            DataCopy(kb[S / 2], K[base + off + 32], {64, 2, 14, 0});
+            DataCopy(vb, V[base + off], {64, 4, 12, 0});
             PipeBarrier<PIPE_ALL>();
             Cast(q, qb, RoundMode::CAST_NONE, 3 * S);
             PipeBarrier<PIPE_ALL>();
@@ -38,10 +40,20 @@ __aicore__ inline void run(GM_ADDR a, GM_ADDR b, GM_ADDR c, GM_ADDR p, GM_ADDR r
                 DataCopy(Z[(j + 4) * 2 * S], v, S);
             }
             if (j < 4) {
-                Duplicate(k2, 0.f, S);
+                if (tile) {
+                    int prev = base + off - 64 * 256;
+                    DataCopy(kb, K[prev], {64, 2, 14, 0});
+                    DataCopy(kb[S / 2], K[prev + 32], {64, 2, 14, 0});
+                    DataCopy(vb, V[prev], {64, 4, 12, 0});
+                    PipeBarrier<PIPE_ALL>();
+                    Cast(k2, kb, RoundMode::CAST_NONE, 2 * S);
+                } else {
+                    Duplicate(k2, 0.f, S);
+                    Duplicate(v2, 0.f, S);
+                }
                 PipeBarrier<PIPE_ALL>();
                 DataCopy(Y[j * 2 * S], k2, {2, S / 16, 0, S / 16});
-                DataCopy(Z[j * 2 * S], k2, S);
+                DataCopy(Z[j * 2 * S], v2, S);
             }
         }
         PipeBarrier<PIPE_ALL>();
@@ -51,7 +63,7 @@ __aicore__ inline void run(GM_ADDR a, GM_ADDR b, GM_ADDR c, GM_ADDR p, GM_ADDR r
 extern "C" __global__ __aicore__ void read_pack(GM_ADDR a, GM_ADDR b, GM_ADDR c, GM_ADDR p,
                                                 GM_ADDR r, GM_ADDR s, GM_ADDR u, GM_ADDR w,
                                                 uint32_t n, uint32_t back) {
-    hot::run(a, b, c, p, r, s);
+    hot::run(a, b, c, p, r, s, back);
 }
 extern "C" __global__ __aicore__ void read_score(GM_ADDR x, GM_ADDR consts, GM_ADDR y, GM_ADDR u,
                                                  GM_ADDR v, GM_ADDR w, GM_ADDR r, GM_ADDR s,
@@ -105,7 +117,7 @@ extern "C" __global__ __aicore__ void read_qk(GM_ADDR a, GM_ADDR b, GM_ADDR c, G
     TPipe pipe;
     TBuf<QuePosition::VECCALC> buf;
     pipe.InitBuffer(buf, 16384 * 4);
-    auto k = buf.Get<float>(), prod = k[N], q = prod[N], rec = q[D], p = rec[8], fade = p[16],
+    auto k = buf.Get<float>(), prod = k[N], q = prod[N], rec = q[D], p = rec[16], fade = p[16],
          s = fade[64], r = s[64], prior = r[64], scale = prior[64], focus = scale[64],
          cf = focus[64], bias = cf[64], tmp = bias[64], tab = tmp[64];
     auto kb = tab[64].ReinterpretCast<BF>(), qb = kb[N];
@@ -121,18 +133,25 @@ extern "C" __global__ __aicore__ void read_qk(GM_ADDR a, GM_ADDR b, GM_ADDR c, G
     PipeBarrier<PIPE_ALL>();
     for (int j = GetBlockIdx(); j < T; j += GetBlockNum()) {
         DataCopy(qb, Q[j * D], D);
-        DataCopy(rec, M[j * 8], 8);
+        DataCopy(rec, M[j * (flags ? 16 : 8)], flags ? 16 : 8);
         Duplicate(fade, 0.f, 64);
         PipeBarrier<PIPE_ALL>();
         Cast(q, qb, RoundMode::CAST_NONE, D);
         int valid[4];
         for (int l = 0; l < 4; l++) {
             int picked = (int)rec.GetValue(l), pos = (picked + 1) & ~3;
-            int count = (picked >= 0 && pos < j - 64) ? j - 64 - pos : 0;
+            // In stream mode the record carries both compact row IDs and
+            // absolute distances. The latter govern causality and decay.
+            int distance = flags ? (int)rec.GetValue(12 + l) : j - pos;
+            if (flags)
+                pos = (int)rec.GetValue(8 + l);
+            int count = (picked >= 0 && pos >= 0 && distance > 64) ? distance - 64 : 0;
             valid[l] = count < 4 ? count : 4;
             if (count) {
                 DataCopy(kb[l * 4 * D], K[pos * D], 4 * D);
-                DataCopy(fade[l * 16], P[16 + (T - 1 - j + pos) * 4], 16);
+                int span = flags ? 81920 : T;
+                if (distance < span)
+                    DataCopy(fade[l * 16], P[16 + (span - 1 - distance) * 4], 16);
             } else
                 Duplicate(k[l * 4 * D], 0.f, 4 * D);
             Duplicate(cf[l * 16], rec.GetValue(4 + l), 16);
@@ -180,7 +199,7 @@ extern "C" __global__ __aicore__ void read_pool(GM_ADDR a, GM_ADDR b, GM_ADDR c,
     TPipe pipe;
     TBuf<QuePosition::VECCALC> buf;
     pipe.InitBuffer(buf, 16384 * 4);
-    auto v = buf.Get<float>(), prod = v[N], rec = prod[N], w = rec[8], br = w[64], local = br[512];
+    auto v = buf.Get<float>(), prod = v[N], rec = prod[N], w = rec[16], br = w[64], local = br[512];
     auto vb = local[D].ReinterpretCast<BF>(), out = vb[N];
     auto offsets = out[D].ReinterpretCast<uint32_t>();
     auto WC = gm<float>(i);
@@ -188,16 +207,17 @@ extern "C" __global__ __aicore__ void read_pool(GM_ADDR a, GM_ADDR b, GM_ADDR c,
         offsets.SetValue(l, 4 * ((l % 4) * 16 + l / 4));
     PipeBarrier<PIPE_ALL>();
     for (int j = GetBlockIdx(); j < T; j += GetBlockNum()) {
-        DataCopy(rec, M[j * 8], 8);
+        DataCopy(rec, M[j * (flags ? 16 : 8)], flags ? 16 : 8);
         DataCopy(w, W[(j / 64 * 256 + j % 64) * 144 + 128], {4, 2, 1150, 0});
         DataCopy(local, X[j / 64 * 4 * 4096 + (j % 64) * 64], {4, 8, 504, 0});
         PipeBarrier<PIPE_ALL>();
         int pages[4];
         for (int l = 0; l < 4; l++) {
             int picked = (int)rec.GetValue(l), pos = (picked + 1) & ~3;
-            pages[l] = (picked >= 0 && pos < j - 64) ? pos : -1;
+            pages[l] =
+                flags ? (int)rec.GetValue(8 + l) : ((picked >= 0 && pos < j - 64) ? pos : -1);
             if (pages[l] >= 0)
-                DataCopy(vb[l * 4 * D], V[pos * D], 4 * D);
+                DataCopy(vb[l * 4 * D], V[pages[l] * D], 4 * D);
             else
                 Duplicate(v[l * 4 * D], 0.f, 4 * D);
         }

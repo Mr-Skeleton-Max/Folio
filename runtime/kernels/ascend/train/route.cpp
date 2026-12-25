@@ -17,14 +17,23 @@ extern "C" __global__ __aicore__ void u4_route(GM_ADDR a, GM_ADDR b, GM_ADDR c, 
     X.SetGlobalBuffer((__gm__ float *)a);
     Q.SetGlobalBuffer((__gm__ float *)b);
     Y.SetGlobalBuffer((__gm__ float *)c);
-    DataCopy(x, X, 2 * T);
-    for (int j = GetBlockIdx(); j < T; j += GetBlockNum()) {
+    // For the resident 32k tile visit four 8k slabs newest first.
+    // Carry the two remaining quotas in scratch columns of the request.
+    const int base = flags ? (flags - 1) * T : 0;
+    DataCopy(x, X[base], T);
+    DataCopy(x[T], X[n + base], T);
+    for (int j = base + GetBlockIdx(); j < int(n); j += GetBlockNum()) {
         DataCopy(req, Q[j * 8], 8);
-        Duplicate(out, -1.f, 64);
+        if (flags && j >= base + T)
+            DataCopy(out, Y[j * 64], 64);
+        else
+            Duplicate(out, -1.f, 64);
         PipeBarrier<PIPE_ALL>();
         CompareScalar(bit, x, req.GetValue(0), CMPMODE::EQ, T);
         CompareScalar(bit[1024], x[T], req.GetValue(1), CMPMODE::EQ, T);
-        int end = (int)req.GetValue(2) - 65;
+        int end = (int)req.GetValue(2) - 65 - base;
+        if (end > T)
+            end = T;
         PipeBarrier<PIPE_V>();
         Cast(tmp, bit, RoundMode::CAST_NONE, 2048);
         PipeBarrier<PIPE_V>();
@@ -34,7 +43,12 @@ extern "C" __global__ __aicore__ void u4_route(GM_ADDR a, GM_ADDR b, GM_ADDR c, 
         PipeBarrier<PIPE_V>();
         CompareScalar(hh, tmp, (half)0, CMPMODE::NE, 256);
         PipeBarrier<PIPE_ALL>();
-        int left = 48, right = 16, count = 0;
+        int left = 48, right = 16;
+        if (flags && j >= base + T) {
+            left = (int)req.GetValue(3);
+            right = (int)req.GetValue(4);
+        }
+        int count = 64 - left - right;
         for (int l = end > 0 ? (end - 1) / 4096 : -1; l >= 0 && count < 64; l--) {
             uint64_t groups = group.GetValue(l) | group.GetValue(2 + l);
             int valid = (end - 1) / 64 - l * 64 + 1;
@@ -54,7 +68,7 @@ extern "C" __global__ __aicore__ void u4_route(GM_ADDR a, GM_ADDR b, GM_ADDR c, 
                     uint64_t live = (left ? lo : 0) | (right ? hi0 : 0);
                     int b0 = 63 - __builtin_clzll(live);
                     uint64_t hit = 1ULL << b0;
-                    out.SetValue(count, float(k * 64 + b0));
+                    out.SetValue(count, float(base + k * 64 + b0));
                     if (left && (lo & hit)) {
                         --left;
                         ++count;
@@ -69,6 +83,12 @@ extern "C" __global__ __aicore__ void u4_route(GM_ADDR a, GM_ADDR b, GM_ADDR c, 
             }
         }
         PipeBarrier<PIPE_ALL>();
+        if (base) {
+            req.SetValue(3, float(left));
+            req.SetValue(4, float(right));
+            PipeBarrier<PIPE_ALL>();
+            DataCopy(Q[j * 8], req, 8);
+        }
         DataCopy(Y[j * 64], out, 64);
         PipeBarrier<PIPE_ALL>();
     }

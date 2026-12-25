@@ -83,19 +83,22 @@ def state(layer, history, group, *, tiled=False):
 class Moments(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, m, u):
+        n = x.numel() // 96
+        if n not in (8192, 32768):
+            raise ValueError("expected 8k or 32k moments")
         if u is None:
-            shape = (1, 8192, 96)
+            shape = (1, n, 96)
             if x.shape != shape or m.shape != shape:
                 raise ValueError("unexpected alignment shape")
-        elif x.shape != (8192, 96) or m.shape != (8192, 4, 96) or u.shape != m.shape:
+        elif x.shape != (n, 96) or m.shape != (n, 4, 96) or u.shape != m.shape:
             raise ValueError("unexpected write inputs")
         if any(t.dtype != torch.float32 for t in (x, m, u) if t is not None):
             raise TypeError("moments require FP32")
-        y = x.new_empty((512, 2, 16, 4) if u is not None else (512, 3, 16))
+        y = x.new_empty((n // 16, 2, 16, 4) if u is not None else (n // 16, 3, 16))
         launch(
             "moments",
             (x, m, u if u is not None else x, y),
-            8192,
+            n,
             2 if u is not None else 0,
         )
         ctx.save_for_backward(x, m, u)
@@ -110,7 +113,7 @@ class Moments(torch.autograd.Function):
         launch(
             "moments",
             (x, m, u if u is not None else x, g.contiguous(), a, b, c),
-            8192,
+            x.numel() // 96,
             3 if u is not None else 1,
         )
         return a, b, c if u is not None else None
@@ -120,7 +123,7 @@ def _write(self, v, m):
     if self.intervene == "blind":
         return self.write(v, m, normalize=normalize)
     d = normalize(m, dim=-1, eps=1e-5)
-    a = Moments.apply(v, m, d).transpose(1, 2).reshape(8192, 8)
+    a = Moments.apply(v, m, d).transpose(1, 2).reshape(len(v), 8)
     b = torch.bmm(d, d.transpose(1, 2)).flatten(1)
     z = torch.cat([a, b], -1)
     return (

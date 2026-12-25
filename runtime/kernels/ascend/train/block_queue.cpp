@@ -219,7 +219,7 @@ struct Op {
     // Tape layout in FP32 head elements: Q, double-width K and V, local
     // probabilities, page probabilities, unrounded Y. The output gradient
     // of the direct head is included in both page values and normalization.
-    void reader(B *p, bool back, const Pack *fn) {
+    void reader(B *p, bool back, const Pack *fn, int tile = 0) {
         auto a = p[0], k = p[1], v = p[2], meta = p[3], par = p[4], geom = p[5];
         float *q = (float *)p[6], *keys = q + N, *vals = keys + 2 * N, *hot = vals + 2 * N,
               *cold = hot + 2 * N, *y = cold + N / 4;
@@ -227,16 +227,16 @@ struct Op {
         if (!back) {
             auto out = p[8], head = p[9];
             float *pair = tmp, *logits = pair + 4 * N, *w = tmp, *z = logits;
-            check(fn[0](40, s, a, k, v, q, keys, vals, a, a, L, 0), "pack");
+            check(fn[0](40, s, a, k, v, q, keys, vals, a, a, L, tile), "pack");
             bmm(q, keys, pair, 1024, 64, 32, 128, false, true);
             check(fn[1](40, s, pair, geom, logits, a, a, a, a, a, 512, 0), "score");
-            check(fn[2](40, s, a, k, meta, par, logits, a, a, a, L, 0), "qk");
+            check(fn[2](40, s, a, k, meta, par, logits, a, a, a, L, tile), "qk");
             Desc src(logits, {512, 64, 144}, ACL_FLOAT), dst(w, {512, 64, 144}, ACL_FLOAT);
             submit("softmax", aclnnSoftmaxGetWorkspaceSize, aclnnSoftmax, src.p, int64_t(-1),
                    dst.p);
             check(fn[3](40, s, w, hot, a, a, a, a, a, a, L, 0), "split");
             bmm(hot, vals, z, 512, 64, 128, 64);
-            check(fn[4](40, s, v, meta, w, z, y, head, out, cold, L, 0), "pool");
+            check(fn[4](40, s, v, meta, w, z, y, head, out, cold, L, tile), "pool");
         } else {
             auto head = p[8], dy = p[9], dh = p[10], result = p[11], remote = p[12];
             float *gy = tmp, *g = tmp + N, *delta = g + N, *dw = delta + 4 * L, *dv = dw + 2 * N,
@@ -248,8 +248,8 @@ struct Op {
             check(fn[1](40, s, hot, dw, delta, geom, ds, a, a, a, L, 0), "ds");
             bmm(ds, keys, dq, 1024, 64, 128, 32);
             bmm(ds, q, dk, 1024, 128, 64, 32, true);
-            check(fn[2](40, s, a, k, v, meta, par, cold, g, remote, L, 0), "far");
-            check(fn[3](40, s, dq, dk, dv, remote, result, a, a, a, L, 0), "merge");
+            check(fn[2](40, s, a, k, v, meta, par, cold, g, remote, L, tile), "far");
+            check(fn[3](40, s, dq, dk, dv, remote, result, a, a, a, L, tile), "merge");
         }
     }
 
@@ -605,6 +605,11 @@ extern "C" int train_group(B *args, int count, int op, Op::Pack *kernels, int fu
     try {
         constexpr int inputs[] = {11, 14, 14, 22, 10, 18, 10, 15, 10, 15, 10, 15, 8};
         constexpr int launches[] = {5, 4, 8, 8, 5, 5, 1, 1, 1, 1, 1, 1, 4};
+        int tile = op >= 14 ? (op - 12) / 2 : 0;
+        if (tile > 4)
+            return -1;
+        if (tile)
+            op &= 1;
         if (op < 0 || op > 12 || count != inputs[op] || functions != launches[op])
             return -1;
         std::array<B, 22> p{};
@@ -620,7 +625,7 @@ extern "C" int train_group(B *args, int count, int op, Op::Pack *kernels, int fu
                     bool back = op & 1;
                     switch (op / 2) {
                     case 0:
-                        run.reader(p.data(), back, fn.data());
+                        run.reader(p.data(), back, fn.data(), tile);
                         break;
                     case 1:
                         run.state(p.data(), back, fn.data());

@@ -3,7 +3,7 @@ using namespace AscendC;
 // Reuse the local code in both halves of the table. Quantization is
 // straight-through in Python. Bucket signs use the unquantized state.
 namespace code {
-constexpr int T = 8192, B = 16, N = B * 96, L = B * 24;
+constexpr int B = 16, N = B * 96, L = B * 24;
 using V = LocalTensor<float>;
 __aicore__ inline GlobalTensor<float> gm(GM_ADDR p) {
     GlobalTensor<float> g;
@@ -51,7 +51,7 @@ extern "C" __global__ __aicore__ void encode_u4(GM_ADDR keys, GM_ADDR hist, GM_A
     auto mask = bits.ReinterpretCast<uint8_t>();
     auto signs = bits.ReinterpretCast<uint16_t>();
     DataCopy(coef, C, 192);
-    for (int j = GetBlockIdx() * B; j < T; j += GetBlockNum() * B) {
+    for (int j = GetBlockIdx() * B; j < int(n); j += GetBlockNum() * B) {
         DataCopy(m, X[j * 288 + 192], {B, 12, 24, 0});
         DataCopy(x, X[j * 288], {B, 12, 24, 0});
         DataCopy(s, X[j * 288 + 168], {B, 3, 33, 0});
@@ -92,11 +92,11 @@ extern "C" __global__ __aicore__ void encode_u4(GM_ADDR keys, GM_ADDR hist, GM_A
         }
         PipeBarrier<PIPE_ALL>();
         DataCopy(P[j], loc, B);
-        DataCopy(P[T + j], hash, B);
+        DataCopy(P[n + j], hash, B);
         DataCopy(R[j * 8], req, B * 8);
         DataCopy(Q[j * 96], a, N);
         for (int k = 0; k < 2; k++) {
-            int pos = (k * T + j) * 240;
+            int pos = (k * n + j) * 240;
             DataCopy(Y[pos], x, {B, 12, 0, 18});
             DataCopy(Y[pos + 96], s, {B, 3, 0, 27});
             DataCopy(Y[pos + 120], s[L], {B, 3, 0, 27});

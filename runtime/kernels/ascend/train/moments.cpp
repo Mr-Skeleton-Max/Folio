@@ -24,14 +24,14 @@ template <int R> __aicore__ inline void scale(V y, V x, V a) {
 // planes (inner product and two squared norms) for alignment.
 template <bool Write, bool Back>
 __aicore__ inline void run(GM_ADDR v, GM_ADDR m, GM_ADDR dir, GM_ADDR aux, GM_ADDR dv, GM_ADDR dm,
-                           GM_ADDR dd) {
+                           GM_ADDR dd, int rows) {
     auto X = gm(v), M = gm(m), U = gm(dir), A = gm(aux), DX = gm(dv), DM = gm(dm), DU = gm(dd);
     TPipe pipe;
     TBuf<QuePosition::VECCALC> buf;
     pipe.InitBuffer(buf, 40000 * 4);
     auto x = buf.Get<float>(), z = x[N], u = z[4 * N], tmp = u[4 * N], d = tmp[4 * N], e = d[4 * N],
          r = e[4 * N], w = r[8 * B];
-    for (int i = GetBlockIdx() * B; i < 8192; i += GetBlockNum() * B) {
+    for (int i = GetBlockIdx() * B; i < rows; i += GetBlockNum() * B) {
         DataCopy(x, X[i * D], N);
         DataCopy(z, M[i * D * (Write ? 4 : 1)], Write ? 4 * N : N);
         if (Write)
@@ -109,11 +109,11 @@ extern "C" __global__ __aicore__ void moments(GM_ADDR a, GM_ADDR b, GM_ADDR c, G
                                               GM_ADDR f, GM_ADDR g, GM_ADDR h, uint32_t n,
                                               uint32_t op) {
     if (op == 0)
-        mom::run<false, false>(a, b, c, d, e, f, g);
+        mom::run<false, false>(a, b, c, d, e, f, g, n);
     if (op == 1)
-        mom::run<false, true>(a, b, c, d, e, f, g);
+        mom::run<false, true>(a, b, c, d, e, f, g, n);
     if (op == 2)
-        mom::run<true, false>(a, b, c, d, e, f, g);
+        mom::run<true, false>(a, b, c, d, e, f, g, n);
     if (op == 3)
-        mom::run<true, true>(a, b, c, d, e, f, g);
+        mom::run<true, true>(a, b, c, d, e, f, g, n);
 }

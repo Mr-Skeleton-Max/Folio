@@ -160,3 +160,46 @@ extern "C" __global__ __aicore__ void state_grad(GM_ADDR dy, GM_ADDR x, GM_ADDR 
     else
         finish<4>(gm(dy), gm(x), gm(m), gm(w), gm(dv), gm(dw));
 }
+
+// The 32768-row affine scan factors as 32 x 32 x 32. Each launch
+// composes five doublings in UB. Reload the preceding group to keep the
+// same floating-point tree even across boundaries. Input and output share
+// the layout of scan35_stage; reversing the rows gives the adjoint.
+extern "C" __global__ __aicore__ void stream_scan(GM_ADDR x, GM_ADDR y, GM_ADDR c, GM_ADDR d,
+                                                  GM_ADDR e, GM_ADDR f, GM_ADDR g, GM_ADDR h,
+                                                  uint32_t heads, uint32_t stage) {
+    constexpr int G = 32, D = 96, R = 2 * G;
+    TPipe pipe;
+    TBuf<QuePosition::VECCALC> buf;
+    pipe.InitBuffer(buf, 2 * R * (D + 8) * 4);
+    auto b = buf.Get<float>(), prev = b[R * D], a = prev[R * D], pa = a[R * 8];
+    auto X = state::gm(x), Y = state::gm(y);
+    int rows = 32768 * heads;
+    int stride = heads << (stage * 5);
+    uint16_t sa = stride - 1, sb = (stride - 1) * 12;
+    for (int j = GetBlockIdx(); j < rows / G; j += GetBlockNum()) {
+        int at = j / stride * G * stride + j % stride;
+        int halo = j >= stride ? G : 0;
+        int start = at - halo * stride;
+        uint16_t n = G + halo;
+        DataCopy(a, X[start * 8], {n, 1, sa, 0});
+        DataCopy(b, X[rows * 8 + start * D], {n, 12, sb, 0});
+        PipeBarrier<PIPE_ALL>();
+        for (int gap = 1; gap < G; gap *= 2) {
+            int k = n - gap;
+            Adds(prev, b, 0.f, k * D);
+            Adds(pa, a, 0.f, k * 8);
+            PipeBarrier<PIPE_V>();
+            MulAddDst(b[gap * D], prev, a[gap * 8], 64, k, {1, 1, 0, 12, 12, 1});
+            MulAddDst(b[gap * D + 64], prev[64], a[gap * 8], 32, k, {1, 1, 0, 12, 12, 1});
+            PipeBarrier<PIPE_V>();
+            Mul(a[gap * 8], a[gap * 8], pa, k * 8);
+            PipeBarrier<PIPE_V>();
+        }
+        PipeBarrier<PIPE_ALL>();
+        if (stage < 2)
+            DataCopy(Y[at * 8], a[halo * 8], {G, 1, 0, sa});
+        DataCopy(Y[rows * 8 + at * D], b[halo * D], {G, 12, 0, sb});
+        PipeBarrier<PIPE_ALL>();
+    }
+}

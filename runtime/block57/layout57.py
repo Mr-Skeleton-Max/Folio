@@ -109,18 +109,20 @@ def compiled(enabled):
     with ThreadPoolExecutor(max_workers=1) as pool:
 
         def begin(t, s, reverse):
-            if not hasattr(t, "cut"):
+            matrix = getattr(t, "matrix_replay", False)
+            cut = getattr(t, "cut", 0)
+            if not matrix and not hasattr(t, "cut"):
                 return orig(t, s, reverse)
             if not hasattr(t, "plans"):
                 t.plans = {}
                 t.plan_bytes = 0
                 t.plan_wait = 0.0
-            if not reverse and s + t.n < t.cut:
+            if not reverse and s + t.n < (t.length if matrix else cut):
                 start = s + t.n
                 pending[start] = pool.submit(
                     compile_tile, start, t.n, t.raw, t.prev, t.live[start], t.ends
                 )
-            if s >= t.cut:
+            if s >= cut and not matrix:
                 return orig(t, s, reverse)
             t.begin(s, reverse)
             if not reverse:
@@ -131,7 +133,8 @@ def compiled(enabled):
                     else compile_tile(s, t.n, t.raw, t.prev, t.live[s], t.ends)
                 )
                 t.plan_wait += time.perf_counter() - stamp
-                t.plans[s] = plan
+                if s < cut:
+                    t.plans[s] = plan
                 t.plan_bytes += (
                     sum(x.nbytes for x in plan[0]) + plan[1].nbytes + plan[2].nbytes
                 )
@@ -146,7 +149,7 @@ def compiled(enabled):
             t.common["order"] = (order, undo, valid[:, None, None], take, ids)
 
         def geometry(t, ledger):
-            if t.s >= getattr(t, "cut", 0):
+            if t.s >= getattr(t, "cut", 0) and not getattr(t, "matrix_replay", False):
                 return old(t, ledger)
             if ledger:
                 return build(t)

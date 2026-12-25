@@ -15,6 +15,7 @@ import numpy as np
 import torch
 import torch_npu
 from flash74 import Attention, Fused
+
 from stack import linear, norm, optimizer, setup
 from task import corpus
 
@@ -38,7 +39,11 @@ def dense(net, raw, layout):
     )
 
 
-def backward(net, raw, layout, deep, bank_mib=None):
+def backward(net, raw, layout, deep, bank_mib=None, *, matrix=False):
+    if matrix and (layout is not None or bank_mib is None or not deep):
+        raise ValueError(
+            "matrix replay requires Folio, fused kernels and a bank budget"
+        )
     if layout is not None:
         loss = (
             dense(net, raw, layout)
@@ -47,16 +52,22 @@ def backward(net, raw, layout, deep, bank_mib=None):
         )
         loss.backward()
         return loss.detach(), None
+    previous = getattr(net, "matrix_replay", False)
+    net.matrix_replay = matrix
     net.fused_replay = deep
     net.replay_bank_bytes = None if bank_mib is None else bank_mib * 2**20
-    loss, tape = engine57.backward_stream(net, raw, 32768, (*engine55.BALANCED[:-1], 1))
-    return loss, tape
+    try:
+        return engine57.backward_stream(net, raw, 32768, (*engine55.BALANCED[:-1], 1))
+    finally:
+        net.matrix_replay = previous
 
 
-def compare(net, raw, layout, bank_mib=None):
+def compare(net, raw, layout, bank_mib=None, *, matrix=False):
     def evaluate(deep, capacity=None):
         net.zero_grad(set_to_none=True)
-        loss, tape = backward(net, raw, layout, deep, capacity)
+        loss, tape = backward(
+            net, raw, layout, deep, capacity, matrix=matrix and capacity is not None
+        )
         g = torch.cat(
             [p.grad.flatten() for p in net.parameters() if p.grad is not None]
         )
@@ -76,7 +87,7 @@ def compare(net, raw, layout, bank_mib=None):
                 "length": len(raw),
                 "full": layout is not None,
                 "baseline": a,
-                "deep" if bank_mib is None else "bank": b,
+                "matrix" if matrix else ("deep" if bank_mib is None else "bank"): b,
                 "bank_limit_mib": bank_mib,
                 "cosine": cos,
                 "rel": rel,
@@ -93,14 +104,15 @@ def compare(net, raw, layout, bank_mib=None):
 
 def run(card, arm, mode, k, steps, bank_mib=8192):
     full = arm == "full"
-    use_bank = mode in ("bank", "check-bank")
+    matrix = mode in ("matrix", "check-matrix")
+    use_bank = matrix or mode in ("bank", "check-bank")
     if use_bank and (arm != "folio" or bank_mib < 0):
         raise ValueError("bank mode requires folio and a nonnegative budget in MiB")
     if not use_bank and (
         arm not in ("full", "folio") or mode not in ("base", "deep", "check")
     ):
         raise ValueError(
-            "expected folio/full and base/deep/check, or folio and bank/check-bank"
+            "expected folio/full and base/deep/check, or folio and [check-]bank/matrix"
         )
     if k not in (32, 64, 128, 256, 512, 768, 1024) or (full and k > 128):
         raise ValueError("use the original dense replay path above 128k")
@@ -116,8 +128,8 @@ def run(card, arm, mode, k, steps, bank_mib=8192):
     for i in range(steps):
         j = 1024 + 128 * i
         raw = torch.from_numpy(tr[j : j + n // 8192].reshape(-1).astype(np.int64))
-        if mode in ("check", "check-bank"):
-            compare(net, raw, layout, capacity)
+        if mode in ("check", "check-bank", "check-matrix"):
+            compare(net, raw, layout, capacity, matrix=matrix)
             gc.collect()
             continue
         for group in opt.param_groups:
@@ -126,7 +138,7 @@ def run(card, arm, mode, k, steps, bank_mib=8192):
         torch.npu.reset_peak_memory_stats()
         start = time.perf_counter()
         opt.zero_grad(set_to_none=False)
-        loss, tape = backward(net, raw, layout, mode != "base", capacity)
+        loss, tape = backward(net, raw, layout, mode != "base", capacity, matrix=matrix)
         grad = (
             opt.clip_grad_norm_fused_(1.0)
             if mode != "base"
@@ -140,6 +152,7 @@ def run(card, arm, mode, k, steps, bank_mib=8192):
             stats = getattr(tape, "stats", {})
             extras = {
                 "bank_limit_mib": capacity,
+                "spill_mib": stats.get("spilled_mib", 0),
                 "bank_mib": stats.get("device_bank_mib", 0),
                 "host_wait_s": stats.get("wait", 0),
                 "host_merge_s": stats.get("merge", 0),

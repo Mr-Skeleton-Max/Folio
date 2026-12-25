@@ -44,6 +44,10 @@ class Reuse(History):
         qc, qp = Rotate.apply(q, g.cs).chunk(2, -1)
         qq = torch.cat((qc * g.scale, qp * g.left), -1).view(-1, 512, 256)
         kv = torch.cat((Rotate.apply(k, g.cs), v), -1).reshape(t.n, 512)
+        return self.projected(qq, kv).view_as(q)
+
+    def projected(self, qq, kv):
+        t, g = self.tape, self.geom
         t.put(1, kv)
         if len(g.prev):
             kv = torch.cat((t.get(1, g.prev), kv), 0)
@@ -61,8 +65,8 @@ class Reuse(History):
                 g.flat,
                 g.right,
                 g.mask,
-                *(x.to(q.device, non_blocking=True) for x in data),
-            ).view_as(q)
+                *(x.to(qq.device, non_blocking=True) for x in data),
+            )
         if hasattr(t, "banks") and not t.reverse:
             from kernels.ascend.train.stream_bank import gather
 
@@ -76,7 +80,7 @@ class Reuse(History):
         if t.reverse:
             data = t.saved_attention.pop(tag)
             y = Saved.apply(
-                qq, kk, vv, g.mask, *(x.to(q.device, non_blocking=True) for x in data)
+                qq, kk, vv, g.mask, *(x.to(qq.device, non_blocking=True) for x in data)
             )
             t.received += sum(x.nbytes for x in data)
         else:
@@ -103,7 +107,7 @@ class Reuse(History):
                 t.sent += dest.nbytes
                 data.append(dest)
             t.saved_attention[tag] = data
-        return y.view_as(q)
+        return y
 
 
 @contextmanager

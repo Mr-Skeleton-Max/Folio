@@ -105,25 +105,50 @@ extern "C" __global__ __aicore__ void read_merge(GM_ADDR a, GM_ADDR b, GM_ADDR c
             DataCopy(k2, Y[(j + 4) * 2 * S], {2, S / 16, S / 16, 0});
             DataCopy(v2, Z[(j + 4) * 2 * S], S);
         }
-        for (int l = 0; l < 2; l++) {
+        for (int l = 0; l < (flags ? 1 : 2); l++) {
             DataCopy(g[l * S], G[l * T * D + off], {64, 4, 28, 0});
             DataCopy(g[l * S + S / 2], G[l * T * D + off + 32], {64, 4, 28, 0});
         }
-        DataCopy(g[2 * S], G[2 * T * D + off], {64, 8, 24, 0});
+        if (!flags)
+            DataCopy(g[2 * S], G[2 * T * D + off], {64, 8, 24, 0});
         PipeBarrier<PIPE_ALL>();
         if (j + 4 < 512) {
             Add(k, k, k2, 2 * S);
             PipeBarrier<PIPE_V>();
         }
-        Add(q, q, g, 3 * S);
+        Add(q, q, g, flags ? S : 3 * S);
         PipeBarrier<PIPE_V>();
-        Cast(qb, q, RoundMode::CAST_RINT, 3 * S);
+        Cast(qb, q, RoundMode::CAST_RINT, flags ? S : 3 * S);
         PipeBarrier<PIPE_ALL>();
         DataCopy(O[off], qb, {64, 2, 0, 14});
         DataCopy(O[off + 32], qb[S / 2], {64, 2, 0, 14});
-        DataCopy(O[T * D + off], kb, {64, 2, 0, 14});
-        DataCopy(O[T * D + off + 32], kb[S / 2], {64, 2, 0, 14});
-        DataCopy(O[2 * T * D + off], vb, {64, 4, 0, 12});
+        if (flags) {
+            // One shared FP32 bank across all four query tiles. The 64
+            // preceding rows receive both the halo and remote contributions.
+            int address =
+                T * (D + 4 * 16) + ((flags - 1) * T + 64 + (j / 4) * 64) * 2 * D + (j % 4) * 64;
+            if (j < 4) {
+                DataCopy(k2, Y[j * 2 * S], {2, S / 16, S / 16, 0});
+                DataCopy(v2, Z[j * 2 * S], S);
+                PipeBarrier<PIPE_ALL>();
+            }
+            SetAtomicAdd<float>();
+            DataCopy(G[address], k, {64, 4, 0, 60});
+            DataCopy(G[address + 32], k[S / 2], {64, 4, 0, 60});
+            DataCopy(G[address + D], v, {64, 8, 0, 56});
+            if (j < 4) {
+                address -= 64 * 2 * D;
+                DataCopy(G[address], k2, {64, 4, 0, 60});
+                DataCopy(G[address + 32], k2[S / 2], {64, 4, 0, 60});
+                DataCopy(G[address + D], v2, {64, 8, 0, 56});
+            }
+            PipeBarrier<PIPE_ALL>();
+            SetAtomicNone();
+        } else {
+            DataCopy(O[T * D + off], kb, {64, 2, 0, 14});
+            DataCopy(O[T * D + off + 32], kb[S / 2], {64, 2, 0, 14});
+            DataCopy(O[2 * T * D + off], vb, {64, 4, 0, 12});
+        }
         PipeBarrier<PIPE_ALL>();
     }
 }
@@ -136,7 +161,7 @@ extern "C" __global__ __aicore__ void read_far(GM_ADDR a, GM_ADDR b, GM_ADDR c, 
     TBuf<QuePosition::VECCALC> buf;
     pipe.InitBuffer(buf, 40000 * 4);
     auto k = buf.Get<float>(), v = k[N], dk = v[N], dv = dk[N], prod = dv[N], q = prod[N], g = q[D],
-         w = g[D], rec = w[64], p = rec[8], fade = p[16], u = fade[64], ds = u[64], delta = ds[64],
+         w = g[D], rec = w[64], p = rec[16], fade = p[16], u = fade[64], ds = u[64], delta = ds[64],
          z = delta[64], bt = z[64], br = bt[64], r = br[1024], sc = r[64], tmp = sc[64],
          mask = tmp[64];
     auto kb = mask[64].ReinterpretCast<BF>(), vb = kb[N], qb = vb[N];
@@ -154,7 +179,7 @@ extern "C" __global__ __aicore__ void read_far(GM_ADDR a, GM_ADDR b, GM_ADDR c, 
     PipeBarrier<PIPE_ALL>();
     for (int j = GetBlockIdx(); j < T; j += GetBlockNum()) {
         DataCopy(qb, Q[j * D], D);
-        DataCopy(rec, M[j * 8], 8);
+        DataCopy(rec, M[j * (flags ? 16 : 8)], flags ? 16 : 8);
         DataCopy(w, W[j * 64], 64);
         DataCopy(g, G[j * D], D);
         DataCopy(u, G[T * D + j / 64 * 256 + (j & 56)], {4, 1, 7, 0});
@@ -165,11 +190,15 @@ extern "C" __global__ __aicore__ void read_far(GM_ADDR a, GM_ADDR b, GM_ADDR c, 
         for (int l = 0; l < 4; l++) {
             int picked = (int)rec.GetValue(l);
             int pos = (picked + 1) & ~3;
-            pages[l] = (picked >= 0 && pos < j - 64) ? pos : -1;
+            pages[l] =
+                flags ? (int)rec.GetValue(8 + l) : ((picked >= 0 && pos < j - 64) ? pos : -1);
             if (pages[l] >= 0) {
-                DataCopy(kb[l * 4 * D], K[pos * D], 4 * D);
-                DataCopy(vb[l * 4 * D], V[pos * D], 4 * D);
-                DataCopy(fade[l * 16], P[16 + (T - 1 - j + pos) * 4], 16);
+                DataCopy(kb[l * 4 * D], K[pages[l] * D], 4 * D);
+                DataCopy(vb[l * 4 * D], V[pages[l] * D], 4 * D);
+                int distance = flags ? (int)rec.GetValue(12 + l) : j - pos;
+                int span = flags ? 81920 : T;
+                if (distance < span)
+                    DataCopy(fade[l * 16], P[16 + (span - 1 - distance) * 4], 16);
             } else {
                 Duplicate(k[l * 4 * D], 0.f, 4 * D);
                 Duplicate(v[l * 4 * D], 0.f, 4 * D);
@@ -228,13 +257,19 @@ extern "C" __global__ __aicore__ void read_far(GM_ADDR a, GM_ADDR b, GM_ADDR c, 
             r.SetValue(4 + k0, r.GetValue(8 + k0));
         PipeBarrier<PIPE_ALL>();
         DataCopy(O[j * D], prod, D);
-        DataCopy(O[3 * T * D + j * 16], r, 16);
+        DataCopy(O[(flags ? 1 : 3) * T * D + j * 16 + (flags ? (flags - 1) * T * 16 : 0)], r, 16);
         PipeBarrier<PIPE_ALL>();
         SetAtomicAdd<float>();
         for (int l = 0; l < 4; l++)
             if (pages[l] >= 0) {
-                DataCopy(O[T * D + pages[l] * D], dk[l * 4 * D], 4 * D);
-                DataCopy(O[2 * T * D + pages[l] * D], dv[l * 4 * D], 4 * D);
+                if (flags) {
+                    const int off = T * (D + 4 * 16) + pages[l] * 2 * D;
+                    DataCopy(O[off], dk[l * 4 * D], {4, 32, 0, 32});
+                    DataCopy(O[off + D], dv[l * 4 * D], {4, 32, 0, 32});
+                } else {
+                    DataCopy(O[T * D + pages[l] * D], dk[l * 4 * D], 4 * D);
+                    DataCopy(O[2 * T * D + pages[l] * D], dv[l * 4 * D], 4 * D);
+                }
             }
         PipeBarrier<PIPE_ALL>();
         SetAtomicNone();

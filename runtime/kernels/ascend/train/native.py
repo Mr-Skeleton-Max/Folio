@@ -83,15 +83,15 @@ def normalize(x, dim=-1, eps=1e-12):
 class _Window(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x):
-        if x.shape != (1, 8199, 32) or x.dtype != torch.bfloat16:
+        if x.shape not in ((1, 8199, 32), (1, 32775, 32)) or x.dtype != torch.bfloat16:
             raise ValueError("expected seven rows of left padding")
-        out = x.new_empty((1, 8192, 8, 32))
+        out = x.new_empty((1, x.size(1) - 7, 8, 32))
         _taps(x, out, 0)
         return out
 
     @staticmethod
     def backward(ctx, g):
-        dx = g.new_empty((1, 8199, 32))
+        dx = g.new_empty((1, g.size(1) + 7, 32))
         _taps(g.contiguous(), dx, 1)
         return dx
 
@@ -109,7 +109,8 @@ def _taps(x, out, back):
     from fusion35 import launch as submit
 
     y = x.view(torch.float32)
-    submit(_tap_kernel(), y, y, out.view(torch.float32), 128, back)
+    blocks = (x if back else out).size(1) // 64
+    submit(_tap_kernel(), y, y, out.view(torch.float32), blocks, back)
 
 
 def window(x, width):
