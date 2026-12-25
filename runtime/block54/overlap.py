@@ -50,35 +50,44 @@ def defer(tape, m, keys, history, ask, candidates):
     if len(old):
         k = torch.cat((k, tape.get("code", old)))
     table = torch.cat([k, torch.cat((codes, a), -1)[0]], 0)
-    loc, s1, s2, sim = Match.apply(table, local).unbind(2)
-    sims = torch.stack((loc, 4 * s1, 4 * s2), -1)
-    prior = F.linear(a, m.query_gate, m.mix_bias)
-    if getattr(tape, "fused_replay", False):
-        from kernels.ascend.train.gate import Gate
-
-        bias = Gate.apply(sims, m.sim_gate)
-    else:
-        bias = F.linear(sims, m.sim_gate)
-    mix = (prior[:, :, None] + bias).softmax(-1)
-    loc = (mix * sims).sum(-1)
     token = (tape.block, tape.s)
+    slots = None
     if replay and token in tape.slots:
         slots = (
             torch.from_numpy(tape.slots[token]).to(a.device, non_blocking=True).long()
         )
+    prior = F.linear(a, m.query_gate, m.mix_bias)
+    if getattr(tape, "stream_rank", False):
+        from kernels.ascend.train.address import ActiveMatch, StreamRank
+
+        dots = ActiveMatch.apply(table, local)
+        chosen, conf, slots = StreamRank.apply(
+            dots, prior, m.sim_gate, m.threshold, ids.float(), slots
+        )
     else:
-        slots = pick(ids, 4 * loc.detach() + sim.detach())
-    chosen = ids.gather(-1, slots.clamp_min(0)).masked_fill(slots < 0, -1)
+        loc, s1, s2, sim = Match.apply(table, local).unbind(2)
+        sims = torch.stack((loc, 4 * s1, 4 * s2), -1)
+        if getattr(tape, "fused_replay", False):
+            from kernels.ascend.train.gate import Gate
+
+            bias = Gate.apply(sims, m.sim_gate)
+        else:
+            bias = F.linear(sims, m.sim_gate)
+        mix = (prior[:, :, None] + bias).softmax(-1)
+        loc = (mix * sims).sum(-1)
+        if slots is None:
+            slots = pick(ids, 4 * loc.detach() + sim.detach())
+        chosen = ids.gather(-1, slots.clamp_min(0)).masked_fill(slots < 0, -1)
+        logits = (48 * loc + F.softplus(18 * (sim - m.threshold))).masked_fill(
+            ids < 0, -1e4
+        )
+        ix = slots.clamp_min(0)
+        conf = logits.log_softmax(-1).gather(-1, ix) + 24 * (loc.gather(-1, ix) - 1)
     if token not in tape.routes:
         # Retrieve the discrete forward choices in one synchronization.
         host = torch.stack([chosen, slots], 0).cpu().numpy()
         tape.routes[token] = host[0]
         tape.slots[token] = host[1].astype(np.int8)
-    logits = (48 * loc + F.softplus(18 * (sim - m.threshold))).masked_fill(
-        ids < 0, -1e4
-    )
-    ix = slots.clamp_min(0)
-    conf = logits.log_softmax(-1).gather(-1, ix) + 24 * (loc.gather(-1, ix) - 1)
     return chosen, conf
 
 

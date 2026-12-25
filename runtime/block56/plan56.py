@@ -26,7 +26,7 @@ class Prefetch:
         torch.npu.set_device(self.tau.device)
         work = self.reads.pop(s, {})
         local, old = compact(self.data[1, s], self.scratch, s, self.n)
-        if len(old):
+        if len(old) and (1, "code") in self.states:
             work[1, "code"] = old
         result = {}
         with torch.npu.stream(self.stream), torch.no_grad():

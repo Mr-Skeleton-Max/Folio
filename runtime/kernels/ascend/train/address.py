@@ -125,7 +125,7 @@ class Rank(torch.autograd.Function):
         return dx, prior, rest[:9].clone().reshape(3, 3), -rest[9], None
 
 
-def _rank(dots, prior, gate, thr, ids, projection, fused=False):
+def _rank(dots, prior, gate, thr, ids, projection, fused=False, slots=None):
     from train44 import pick
 
     loc, s1, s2, sim = dots.unbind(2)
@@ -139,7 +139,8 @@ def _rank(dots, prior, gate, thr, ids, projection, fused=False):
         out = dots.new_empty((1, 8192, 16))
         launch("choose64", (dots, ids, loc, lh, out), 8192)
         return out[:, :, :4].long(), out[:, :, 4:8], out, mix, loc, lh, arg
-    slots = pick(ids, 4 * loc + sim)
+    if slots is None:
+        slots = pick(ids, 4 * loc + sim)
     ix = slots.clamp_min(0)
     chosen = ids.gather(-1, ix).masked_fill(slots < 0, -1)
     conf = lh.gather(-1, ix) + 24 * (loc.gather(-1, ix) - 1)
@@ -155,14 +156,14 @@ class LowerRank(Rank):
     # address quantizer. Preserve the original forward order in block one.
 
     @staticmethod
-    def forward(ctx, dots, prior, gate, thr, ids, fused=False):
+    def forward(ctx, dots, prior, gate, thr, ids, fused=False, slots=None):
         width = dots.size(-1)
         if width not in (64, 112, 160):
             raise ValueError("unexpected candidate count")
         rows = 16 if width == 64 else 8
         project = F.linear if width == 64 else aligned_projection
         chosen, conf, slots, mix, loc, lh, arg = _rank(
-            dots, prior, gate, thr, ids, project, fused
+            dots, prior, gate, thr, ids, project, fused, slots
         )
         tape = (
             torch.cat(
@@ -181,11 +182,13 @@ class LowerRank(Rank):
 
 class FusedLowerRank(LowerRank):
     @staticmethod
-    def forward(ctx, dots, prior, gate, thr, ids):
+    def forward(ctx, dots, prior, gate, thr, ids, return_slots=False):
+        n = dots.shape[1]
         if (
-            dots.shape != (1, 8192, 4, 64)
-            or prior.shape != (1, 8192, 3)
-            or ids.shape != (1, 8192, 64)
+            n not in (8192, 32768)
+            or dots.shape != (1, n, 4, 64)
+            or prior.shape != (1, n, 3)
+            or ids.shape != (1, n, 64)
             or gate.shape != (3, 3)
             or thr.numel() != 1
             or any(t.dtype != torch.float32 for t in (dots, prior, gate, thr, ids))
@@ -196,34 +199,59 @@ class FusedLowerRank(LowerRank):
         params = torch.nn.functional.pad(
             torch.cat((gate.flatten(), thr.view(1))), (0, 6)
         )
-        out = dots.new_empty(1, 8192, 16)
-        tape = dots.new_empty((512, 6, 16, 64))
-        submit(
-            SCORE,
-            dots,
-            prior,
-            params,
-            ids,
-            out,
-            tape,
-            dots.new_empty(15 * 8192 * 64 + 24),
-        )
+        out = dots.new_empty(1, n, 16)
+        tape = dots.new_empty((n // 16, 6, 16, 64))
+        workspace = dots.new_empty(15 * 8192 * 64 + 24)
+        # All scores reference the full history. Only independent queries
+        # are partitioned to reuse the 8k matrix group.
+        for start in range(0, n, 8192):
+            tile = slice(start, start + 8192)
+            submit(
+                SCORE,
+                dots[:, tile],
+                prior[:, tile],
+                params,
+                ids[:, tile],
+                out[:, tile],
+                tape[start // 16 : start // 16 + 512],
+                workspace,
+            )
         ctx.save_for_backward(dots, params, ids, out, tape)
+        if return_slots:
+            return out[:, :, :4].long(), out[:, :, 4:8], out[:, :, 8:12].long()
         return out[:, :, :4].long(), out[:, :, 4:8]
+
+
+class StreamRank(FusedLowerRank):
+    @staticmethod
+    def forward(ctx, dots, prior, gate, thr, ids, fixed):
+        if fixed is None:
+            return FusedLowerRank.forward(ctx, dots, prior, gate, thr, ids, True)
+        else:
+            chosen, conf = LowerRank.forward(
+                ctx, dots, prior, gate, thr, ids, False, fixed
+            )
+        return chosen, conf, fixed
+
+    @staticmethod
+    def backward(ctx, _, dc, _slots):
+        return (*Rank.backward(ctx, None, dc), None)
 
 
 class ActiveMatch(torch.autograd.Function):
     @staticmethod
     def forward(ctx, t, i):
         if (
-            t.shape != (16384, 240)
-            or i.shape != (1, 8192, 64)
+            i.shape not in ((1, 8192, 64), (1, 32768, 64))
+            or t.shape != (len(t), 240)
+            or len(t) < 2 * i.size(1)
             or t.dtype != torch.float32
             or i.dtype != torch.float32
         ):
-            raise ValueError("expected the 8k U4 table and 64 FP32 slots")
-        y = t.new_empty((1, 8192, 4, 64))
-        launch("match_slots", (t, i, y), 8192, 8192)
+            raise ValueError("expected a U4 table and 64 FP32 slots")
+        n = i.size(1)
+        y = t.new_empty((1, n, 4, 64))
+        launch("match_slots", (t, i, y), n, len(t) - n)
         ctx.save_for_backward(t, i)
         return y
 
@@ -231,7 +259,7 @@ class ActiveMatch(torch.autograd.Function):
     def backward(ctx, g):
         t, i = ctx.saved_tensors
         dx = torch.zeros_like(t)
-        launch("match_deriv", (t, i, dx, g.contiguous()), 8192, 8192)
+        launch("match_deriv", (t, i, dx, g.contiguous()), i.size(1), len(t) - i.size(1))
         return dx, None
 
 

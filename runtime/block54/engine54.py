@@ -109,6 +109,8 @@ def train(net, x, c, policy, tail_only=False):
     if getattr(net, "fused_replay", False):
         # The fused projection saves a different sequence of tensors.
         b.key += ("fused_replay",)
+    if getattr(net, "replay_bank_bytes", None) is not None:
+        b.key += ("stream_rank",)
     loss = 0.0
     inputs = []
     for s in range(first, len(x), c):

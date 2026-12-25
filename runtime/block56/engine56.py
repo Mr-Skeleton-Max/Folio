@@ -86,6 +86,10 @@ def backward_stream(
             if mode != "base":
                 from plan56 import Prefetch
 
+                bank_bytes = getattr(net, "replay_bank_bytes", None)
+                if mode == "flow" and bank_bytes is not None:
+                    from kernels.ascend.train.stream_bank import Cached as Prefetch
+
                 class Plan(
                     *(
                         (Prefetch, Parallel)
@@ -93,6 +97,7 @@ def backward_stream(
                         else (Parallel,)
                     )
                 ):
+                    limit = bank_bytes
                     gather = mode != "merge"
                     late = mode in ("late", "flow")
                     async_send = mode == "flow"

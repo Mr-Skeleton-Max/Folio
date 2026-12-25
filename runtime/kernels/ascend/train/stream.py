@@ -38,7 +38,7 @@ def dense(net, raw, layout):
     )
 
 
-def backward(net, raw, layout, deep):
+def backward(net, raw, layout, deep, bank_mib=None):
     if layout is not None:
         loss = (
             dense(net, raw, layout)
@@ -48,22 +48,23 @@ def backward(net, raw, layout, deep):
         loss.backward()
         return loss.detach(), None
     net.fused_replay = deep
+    net.replay_bank_bytes = None if bank_mib is None else bank_mib * 2**20
     loss, tape = engine57.backward_stream(net, raw, 32768, (*engine55.BALANCED[:-1], 1))
     return loss, tape
 
 
-def compare(net, raw, layout):
-    def evaluate(deep):
+def compare(net, raw, layout, bank_mib=None):
+    def evaluate(deep, capacity=None):
         net.zero_grad(set_to_none=True)
-        loss, tape = backward(net, raw, layout, deep)
+        loss, tape = backward(net, raw, layout, deep, capacity)
         g = torch.cat(
             [p.grad.flatten() for p in net.parameters() if p.grad is not None]
         )
         pages = {} if tape is None else {k: v.copy() for k, v in tape.routes.items()}
         return float(loss), g, pages
 
-    a, g, old = evaluate(False)
-    b, h, new = evaluate(True)
+    a, g, old = evaluate(bank_mib is not None)
+    b, h, new = evaluate(True, bank_mib)
     assert old.keys() == new.keys()
     changes = sum(np.count_nonzero(old[k] != new[k]) for k in old)
     slots = sum(x.size for x in old.values())
@@ -75,7 +76,8 @@ def compare(net, raw, layout):
                 "length": len(raw),
                 "full": layout is not None,
                 "baseline": a,
-                "deep": b,
+                "deep" if bank_mib is None else "bank": b,
+                "bank_limit_mib": bank_mib,
                 "cosine": cos,
                 "rel": rel,
                 "slot_changes": changes,
@@ -89,12 +91,20 @@ def compare(net, raw, layout):
         assert slots == 8 * len(raw)
 
 
-def run(card, arm, mode, k, steps):
+def run(card, arm, mode, k, steps, bank_mib=8192):
     full = arm == "full"
-    if arm not in ("full", "folio") or mode not in ("base", "deep", "check"):
-        raise ValueError("expected folio/full and base/deep/check")
+    use_bank = mode in ("bank", "check-bank")
+    if use_bank and (arm != "folio" or bank_mib < 0):
+        raise ValueError("bank mode requires folio and a nonnegative budget in MiB")
+    if not use_bank and (
+        arm not in ("full", "folio") or mode not in ("base", "deep", "check")
+    ):
+        raise ValueError(
+            "expected folio/full and base/deep/check, or folio and bank/check-bank"
+        )
     if k not in (32, 64, 128, 256, 512, 768, 1024) or (full and k > 128):
         raise ValueError("use the original dense replay path above 128k")
+    capacity = bank_mib if use_bank else None
     setup(card)
     n = 1024 * k
     tr = corpus("../train")
@@ -106,8 +116,8 @@ def run(card, arm, mode, k, steps):
     for i in range(steps):
         j = 1024 + 128 * i
         raw = torch.from_numpy(tr[j : j + n // 8192].reshape(-1).astype(np.int64))
-        if mode == "check":
-            compare(net, raw, layout)
+        if mode in ("check", "check-bank"):
+            compare(net, raw, layout, capacity)
             gc.collect()
             continue
         for group in opt.param_groups:
@@ -116,18 +126,29 @@ def run(card, arm, mode, k, steps):
         torch.npu.reset_peak_memory_stats()
         start = time.perf_counter()
         opt.zero_grad(set_to_none=False)
-        loss, tape = backward(net, raw, layout, mode == "deep")
+        loss, tape = backward(net, raw, layout, mode != "base", capacity)
         grad = (
             opt.clip_grad_norm_fused_(1.0)
-            if mode == "deep"
+            if mode != "base"
             else torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
         )
         opt.step()
         torch.npu.synchronize()
         secs = time.perf_counter() - start
+        extras = {}
+        if use_bank:
+            stats = getattr(tape, "stats", {})
+            extras = {
+                "bank_limit_mib": capacity,
+                "bank_mib": stats.get("device_bank_mib", 0),
+                "host_wait_s": stats.get("wait", 0),
+                "host_merge_s": stats.get("merge", 0),
+                "host_gather_s": stats.get("gather", 0),
+            }
         print(
             json.dumps(
                 {
+                    **extras,
                     "card": card,
                     "arm": arm,
                     "mode": mode,
@@ -150,4 +171,11 @@ def run(card, arm, mode, k, steps):
 
 
 if __name__ == "__main__":
-    run(int(sys.argv[1]), sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5]))
+    run(
+        int(sys.argv[1]),
+        sys.argv[2],
+        sys.argv[3],
+        int(sys.argv[4]),
+        int(sys.argv[5]),
+        *map(int, sys.argv[6:]),
+    )

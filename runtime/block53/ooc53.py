@@ -157,6 +157,7 @@ def block(tape, m, raw, bridge=None, skip=None):
 
 
 def segment(tape, net, s, reverse, last_only):
+    tape.stream_rank = getattr(net, "replay_bank_bytes", None) is not None
     tape.fused_replay = getattr(net, "fused_replay", False)
     begin(tape, s, reverse)
     raw = tape.raw[s : s + tape.n].to(tape.tau.device, non_blocking=True)[None]

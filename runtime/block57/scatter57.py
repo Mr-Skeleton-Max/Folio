@@ -53,10 +53,10 @@ def scatter(k, v, right, flat, n):
     return z.bfloat16()
 
 
-def backward(ctx, dy):
+def backward(ctx, dy, *, collect=gather):
     q, kv, flat, right, mask, y, mx, den = ctx.saved_tensors
     width = right.shape[1]
-    k, v = gather(kv, flat, width, right)
+    k, v = collect(kv, flat, width, right)
     dq, dk, dv, _ = torch_npu.npu_fusion_attention_grad(
         q,
         k,

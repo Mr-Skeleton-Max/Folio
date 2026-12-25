@@ -48,7 +48,10 @@ class Reuse(History):
         if len(g.prev):
             kv = torch.cat((t.get(1, g.prev), kv), 0)
         if t.reverse and t.late:
-            from late56 import Late
+            if hasattr(t, "banks"):
+                from kernels.ascend.train.stream_bank import LedgerLate as Late
+            else:
+                from late56 import Late
 
             data = t.saved_attention.pop((t.s, t.block))
             t.received += sum(x.nbytes for x in data)
@@ -60,10 +63,15 @@ class Reuse(History):
                 g.mask,
                 *(x.to(q.device, non_blocking=True) for x in data),
             ).view_as(q)
-        rows = kv.index_select(0, g.flat).view(-1, g.width, 4, 128)
-        kc, kp, val = rows.split((32, 32, 64), -1)
-        kk = torch.cat((kc, kp * g.right), -1).view(-1, g.width, 256)
-        vv = val.contiguous().view(-1, g.width, 256)
+        if hasattr(t, "banks") and not t.reverse:
+            from kernels.ascend.train.stream_bank import gather
+
+            kk, vv = gather(kv, g.flat, g.width, g.right)
+        else:
+            rows = kv.index_select(0, g.flat).view(-1, g.width, 4, 128)
+            kc, kp, val = rows.split((32, 32, 64), -1)
+            kk = torch.cat((kc, kp * g.right), -1).view(-1, g.width, 256)
+            vv = val.contiguous().view(-1, g.width, 256)
         tag = (t.s, t.block)
         if t.reverse:
             data = t.saved_attention.pop(tag)
