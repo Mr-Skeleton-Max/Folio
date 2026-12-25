@@ -13,7 +13,24 @@ How much history must a model read to generate one token? Folio stores the index
 
 ![Folio architecture and the pages read by one query](docs/Folio-architecture.png)
 
-## Results
+## Ascend training update
+
+The [optimized training kernels](runtime/kernels/ascend/train) run a **1,048,576-token training step at 118,855 input tokens/s** on one Ascend 910B3, with **20.37 GiB** of peak device tensor memory. The model processes one continuous sequence in 32 tiles. Gradients cross tile boundaries, and all 1,048,575 next-token targets contribute to one AdamW update.
+
+| Sequence per device | Execution | Folio tokens/s | Full attention tokens/s |
+|---|---|---:|---:|
+| 8k | One device, resident training | 187,818 | 184,408 |
+| 8k | Two devices, synchronous data parallel, aggregate | 358,432 | 344,821 |
+| 32k | One device, continuous training | 181,014 | — |
+| 1M | One device, continuous training with host replay | 118,855 | — |
+
+These are complete training steps for the released two-block Folio (16.58M parameters) at 64 candidates per query per block. The 8k comparison uses fused causal attention in all 12 baseline layers. The longer runs measure Folio's scaling from 32k to 1M, where it retains **65.66%** of its 32k throughput. Single-device rates pool independent runs on two boards. The 1M run uses an 11 GiB device history budget and 6,944 MiB of host checkpoints.
+
+The [sparse reader](runtime/kernels/ascend/train/matrix_reader.cpp) and [its backward pass](runtime/kernels/ascend/train/matrix_grad.cpp) use Ascend matrix units. For long sequences, [Ledger attention](runtime/kernels/ascend/backward/ledger57.cpp) reads historical keys and values directly, while [the replay engine](runtime/kernels/ascend/train/stream_matrix.py) reuses attention outputs and propagates state gradients across tiles.
+
+[Benchmark commands](#ascend-910b) · [Training protocol and numerical checks](docs/ascend-training.md) · [8k measurements](docs/validation/train-910b3-reader.jsonl) · [32k and 1M measurements](docs/validation/train-910b3-carry.jsonl)
+
+## Paper results (v1)
 
 | Experiment | Folio | Full attention |
 |---|---:|---:|
@@ -24,7 +41,7 @@ How much history must a model read to generate one token? Folio stores the index
 | 1M, peak active tensor memory during decode | 351 MiB | 13,074 MiB |
 | 1M, training tokens/s | 33,655 | 2,666 |
 
-The first two rows use the mixed curriculum. A single wrong token fails a passage. The language row uses separate language-only training. The hardware rows measure a single Ascend 910B3. Decoding uses Folio-Joint and Full-LM with matched token inputs. Training uses the two mixed checkpoints with host-memory replay for Folio and fused causal attention for the baseline. Table 14 separates prefill from decoding. At 1M the full-attention baseline finishes the complete prefill-plus-decode stream sooner.
+The table reports the original paper measurements, including the earlier training kernels. The first two rows use the mixed curriculum. A single wrong token fails a passage. The language row uses separate language-only training. The hardware rows measure a single Ascend 910B3. Decoding uses Folio-Joint and Full-LM with matched token inputs. Training uses the two mixed checkpoints with host-memory replay for Folio and fused causal attention for the baseline. Table 14 separates prefill from decoding. At 1M the full-attention baseline finishes the complete prefill-plus-decode stream sooner.
 
 At 1M, masking reads beyond 128k raises perplexity on all seven endings of one book. Folio-Joint completes 43 of 64 passages on the fixed panel and 3 of 16 on a different growing stream. The conditional test scores 0 of 128 pairs even with both options available. See Tables 3, 21 and 22 for the protocols and [the inputs](https://huggingface.co/datasets/1i23uy419234102/Folio-Data).
 
@@ -59,18 +76,33 @@ python3 -m kernels.check_stream "$device" --direct
 
 ### Ascend 910B
 
-[Post-release training kernels and timings](docs/ascend-training.md) cover 8k pretraining, two-device data parallelism and host replay up to 1M. The table above retains the original paper measurements.
-
-With a matching PyTorch, torch_npu and CANN environment, run the original experiments from the repository root.
+Load CANN and install the matching PyTorch and torch_npu packages on a Linux Arm64 host. From the repository root, fetch the checkpoints and inputs, then build the Ascend runtime including the optimized training kernels.
 
 ```bash
+python3 fetch.py all
 cd runtime
 source env.sh
 bash build.sh
 python evaluate.py 0
 ```
 
-Use `python3 fetch.py joint` from the repository root for the SSD path or `python3 fetch.py all` for all six checkpoints and the experimental inputs. The [reproduction guide](docs/reproduce.md) covers native dependencies, training, SSD setup and the matched baselines. The paper's long-sequence training with host-memory replay uses Ascend. The CUDA and MPS training paths keep activations on device.
+Run the benchmarks below from the same shell. The first two commands time full 8k updates on device 0. The last two use a device history budget of 11,264 MiB and include one warmup step each.
+
+```bash
+python -m kernels.ascend.train.bench 0 folio tiled 384
+python -m kernels.ascend.train.bench 0 full tiled 384
+python -m kernels.ascend.train.stream 0 folio direct 32 41 11264
+python -m kernels.ascend.train.stream 0 folio direct 1024 9 11264
+```
+
+For 8k synchronous training on two devices, run each model separately.
+
+```bash
+torchrun --standalone --nproc-per-node=2 --module kernels.ascend.train.parallel folio tiled 192
+torchrun --standalone --nproc-per-node=2 --module kernels.ascend.train.parallel full tiled 192
+```
+
+For SSD inference alone, `python3 fetch.py joint` from the repository root fetches the relevant weights and inputs. The [reproduction guide](docs/reproduce.md) covers native dependencies, training, SSD setup and the matched baselines. The paper's long-sequence training with host-memory replay uses Ascend. The CUDA and MPS training paths keep activations on device.
 
 ## Citation
 
