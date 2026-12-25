@@ -12,11 +12,11 @@ import late56
 
 
 @lru_cache(None)
-def kernels():
+def kernels(name="scatter57"):
     C.CDLL("libascendcl.so", mode=C.RTLD_GLOBAL)
     C.CDLL("libruntime.so", mode=C.RTLD_GLOBAL)
     d = Path(__file__).parent / "ascend"
-    f = C.CDLL(str(d / "libledger57.so")).aclrtlaunch_scatter57
+    f = getattr(C.CDLL(str(d / "libledger57.so")), "aclrtlaunch_" + name)
     f.argtypes = [C.c_uint32] + [C.c_void_p] * 6 + [C.c_uint32] * 2
     f.restype = C.c_uint32
     enqueue = C.CDLL(str(d / "libqueue57.so")).enqueue57
@@ -42,15 +42,80 @@ def scatter(k, v, right, flat, n):
         flat.int().contiguous(),
     )
     z = torch.zeros((n, 512), dtype=torch.float32, device=k.device)
-    f, enqueue = kernels()
+    _submit("scatter57", k, v, right, idx, z, total, n)
+    return z.bfloat16()
+
+
+def _submit(name, k, v, right, idx, z, total, n):
+    f, enqueue = kernels(name)
     args = [x.data_ptr() for x in (k, v, right, idx, z)] + [total, n]
     if os.environ.get("TASK_QUEUE_ENABLE") == "0":
         status = f(40, torch.npu.current_stream().npu_stream, *args)
     else:
         status = enqueue(f, 40, *args)
     if status:
-        raise RuntimeError("scatter57 launch failed")
+        raise RuntimeError(f"{name} launch failed")
+
+
+def heads(x):
+    return x.view(64, 512, 4, 64).transpose(1, 2).contiguous()
+
+
+def expand_heads(kv, idx, right):
+    width = right.shape[1]
+    if (
+        width % 64
+        or not 0 < width < 2**17
+        or right.shape != (64, width, 4, 1)
+        or kv.ndim != 2
+        or kv.shape[1] != 512
+        or not 0 < len(kv) < 2**22
+        or idx.numel() != 64 * width
+        or idx.dtype != torch.int32
+        or kv.dtype != torch.bfloat16
+        or right.dtype != kv.dtype
+        or kv.device.type != "npu"
+        or any(x.device != kv.device or not x.is_contiguous() for x in (kv, right, idx))
+    ):
+        raise ValueError("invalid 32k Ledger replay layout")
+    k = kv.new_empty((64, 4, width, 64))
+    v = torch.empty_like(k)
+    _submit("expand_heads", k, v, right, idx, kv, width, len(kv))
+    return k, v
+
+
+def merge_heads(k, v, right, idx, n):
+    z = torch.zeros((n, 512), dtype=torch.float32, device=k.device)
+    _submit(
+        "merge_heads", k.contiguous(), v.contiguous(), right, idx, z, right.shape[1], n
+    )
     return z.bfloat16()
+
+
+def backward_heads(ctx, dy):
+    """Only the short query side changes layout outside the fused transfers."""
+    q, kv, flat, right, mask, y, mx, den = ctx.saved_tensors
+    idx = flat.int().contiguous()
+    k, v = expand_heads(kv, idx, right)
+    dq, dk, dv, _ = torch_npu.npu_fusion_attention_grad(
+        heads(q),
+        k,
+        v,
+        heads(dy.contiguous()),
+        4,
+        "BNSD",
+        atten_mask=mask,
+        softmax_max=mx,
+        softmax_sum=den,
+        attention_in=heads(y),
+        scale_value=0.125,
+        keep_prob=1.0,
+        sparse_mode=1,
+        inner_precise=1,
+    )
+    del k, v
+    dkv = merge_heads(dk, dv, right, idx, len(kv))
+    return dq.transpose(1, 2).reshape_as(q), dkv, None, None, None, None, None, None
 
 
 def backward(ctx, dy, *, collect=gather):

@@ -127,6 +127,52 @@ A second, single-board diagnostic kept all activations on the device. At 32k the
 
 For length scaling within the standard streaming policy, the 1M endpoint below retains 87.0% of its matched 32k baseline. As a separate comparison across implementations, 57,071 at 1M is 29.9% of the specialized 8k rate above.
 
+### Head-major Ledger replay
+
+With the same 11 GiB history budget, the two-block model retained **84.75%** of its 32k training rate at 1,048,576 tokens. Throughput at 1M rose by **5.87%** relative to `3def1aa`. The 32k single-tile path has no prefix to replay and follows the same code as before.
+
+[Update records and diagnostics](validation/train-910b3-heads.jsonl) · [Ascend C transfers](../runtime/kernels/ascend/backward/ledger57.cpp) · [Native gradient](../runtime/block57/scatter57.py) · [Forward replay](../runtime/block56/reuse56.py)
+
+![Training throughput and Ledger backward time](validation/train-910b3-heads.png)
+
+| Run | 32k tok/s | 1M tok/s | Retention | 1M peak GiB |
+|---|---:|---:|---:|---:|
+| Previous, pooled | 137,402 | 109,287 | 79.54% | 20.49 |
+| New, board 0 | 135,567 | 114,646 | 84.57% | 20.49 |
+| New, board 1 | 137,502 | 116,783 | 84.93% | 20.49 |
+| New, pooled | 136,528 | 115,705 | 84.75% | 20.49 |
+
+Each 910B3 ran independently. The two lengths used opposite run orders on the two boards. We checked the input digest, step index, board and history limit against the previous long endpoint test. Each board ran one warmup per length, then 40 updates at 32k and eight at 1M. Timing covers all next-token targets, backward across all tile boundaries, clipping, AdamW and device synchronization. Rates use total tokens divided by summed single-board time. At 1M, the input and retained history remain continuous across all 32 tiles. The pinned checkpoint payload was 6,944 MiB per update.
+
+An additional 8 GiB history-budget control on board 1 measured **109,446 tokens/s** against 103,292 previously on the same three timed inputs. Peak tensor allocation was 17.89 GiB.
+
+**Why layout matters.** The 31 prefix tiles contain two Ledger attention calls each. A tile has 64 groups of 512 queries, each attending to a different set of historical keys. The previous layout packed all heads together per token (BSH). Placing each head's sequence together (BNSD) made the native attention gradient faster. On a group width of 14,208 the gradient call dropped from 23.02 to 19.15 ms. Explicitly transposing inputs and outputs took the combined time to 33.21 ms. The new kernel writes selected K/V rows directly into head-major buffers. Its reverse maps the gradients directly back into compact producer rows. Only the short query side needs separate layout changes.
+
+**Backward measurements.** Device-event intervals in milliseconds, summed over the 62 prefix attention gradients on board 1 after one warmup. The same 1M input was used in each probe. Timings exclude diagnostic tensor comparisons.
+
+| Layout | Expand history | Attention gradient | Merge gradients | Sum |
+|---|---:|---:|---:|---:|
+| BSH | 147.6 | 1,183.4 | 134.9 | 1,465.9 |
+| BNSD with fused transfers | 145.1 | 995.4 | 133.4 | 1,274.0 |
+| BNSD with double buffering | 128.9 | 996.3 | 124.7 | 1,250.0 |
+
+The two halves of the on-chip buffer alternate in groups of 16 rows. Explicit events order reads, vector arithmetic and writes before a buffer is reused. Only the positional 32 channels of each 64-channel key undergo scaling and BF16 rounding. Contributions from repeated rows accumulate in FP32.
+
+The endpoint run also uses the new layout for prefix forward attention. A separate board-0 probe measured prefix forward at 2.53 s (previously 2.93), the final tile at 0.28 s (previously 0.29), and prefix replay plus backward at 6.30 s (previously 6.51). These intervals include synchronization between phases and exclude clipping and AdamW.
+
+**Correctness.** Relative to the reference full gradient at fixed weights, the 1M check preserved all 8,388,608 page slots. The relative L2 gradient difference was 0.0198% and the absolute loss difference was 1.5e-07. The 64k zero-budget and 128k checks also preserved all page slots. On ten sampled attention calls the new layout matched the original K/V expansion exactly. The maximum relative error across the query and expanded K/V gradients was 0. The largest relative difference after atomic accumulation was 8.9e-08.
+
+Rebuild the native library from `runtime` with CANN loaded. These commands assume the other Folio kernels and the released training assets are already installed.
+
+```bash
+source env.sh
+bash kernels/ascend/backward/build.sh
+python -m kernels.ascend.train.verify 0 direct
+python -m kernels.ascend.train.stream 0 folio check-direct 1024 1 11264
+python -m kernels.ascend.train.stream 0 folio direct 1024 9 11264
+python -m kernels.ascend.train.stream 0 folio direct 32 41 11264
+```
+
 ### Prefix replay and backward
 
 The longer endpoint test retained **79.54%** of 32k training throughput on Ascend 910B3. Two-block Folio reached **109,287 tokens/s at 1M** and **137,402 at 32k**, pooled over independent single-board runs. Peak tensor allocation at 1M was 20.49 GiB. The history budget was 11 GiB.

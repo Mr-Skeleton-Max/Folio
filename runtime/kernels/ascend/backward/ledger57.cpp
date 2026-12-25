@@ -92,3 +92,103 @@ extern "C" __global__ __aicore__ void scatter57(
         SetAtomicNone();
     }
 }
+
+// Replay has 64 groups of 512 queries. Feed the native BNSD gradient
+// directly from compact [producer, head, K|V] rows. A 16-row batch never
+// crosses a group boundary. Each transfer covers one head of that batch.
+namespace head_major {
+using BF = bfloat16_t;
+template <class T> __aicore__ inline GlobalTensor<T> gm(GM_ADDR ptr) {
+    GlobalTensor<T> g;
+    g.SetGlobalBuffer((__gm__ T *)ptr);
+    return g;
+}
+
+template <bool reverse>
+__aicore__ inline void transfer(GM_ADDR key, GM_ADDR value, GM_ADDR scale, GM_ADDR flat,
+                                GM_ADDR rows, uint32_t width, uint32_t limit) {
+    constexpr int B = 16, H = B * 4, W = 512 * B;
+    auto k = gm<BF>(key), v = gm<BF>(value), r = gm<BF>(scale);
+    auto ids = gm<int32_t>(flat);
+    auto src = gm<BF>(rows);
+    auto dst = gm<float>(rows);
+    TPipe pipe;
+    TBuf<QuePosition::VECCALC> buf;
+    pipe.InitBuffer(buf, 128 * 1024);
+    // Each half of UB owns its indices, scales, interleaved rows and FP32 work.
+    if constexpr (reverse)
+        SetAtomicAdd<float>();
+    uint32_t stride = GetBlockNum() * B;
+    for (uint32_t j = GetBlockIdx() * B, turn = 0; j < 64 * width; j += stride, ++turn) {
+        int slot = turn & 1;
+        auto x = buf.Get<float>()[slot * 16384], w = x[W], bg = w[H];
+        auto idx = bg[8 * H].ReinterpretCast<int32_t>();
+        auto data = idx[B].ReinterpretCast<BF>(), wt = data[W];
+        if (turn >= 2)
+            WaitFlag<HardEvent::MTE3_MTE2>(slot);
+        uint32_t off = (j + 3 * (j / width) * width) * 64;
+        DataCopy(idx, ids[j], B);
+        SetFlag<HardEvent::MTE2_S>(slot);
+        DataCopy(wt, r[j * 4], H);
+        if constexpr (reverse) {
+            for (int h = 0; h < 4; h++) {
+                uint32_t base = off + h * width * 64;
+                DataCopy(data[h * 128], k[base], {B, 4, 0, 28});
+                DataCopy(data[h * 128 + 64], v[base], {B, 4, 0, 28});
+            }
+        } else {
+            WaitFlag<HardEvent::MTE2_S>(slot);
+            for (int i = 0; i < B; i++) {
+                uint32_t row = idx.GetValue(i);
+                if (row < limit)
+                    DataCopy(data[i * 512], src[row * 512], 512);
+            }
+        }
+        SetFlag<HardEvent::MTE2_V>(slot);
+        WaitFlag<HardEvent::MTE2_V>(slot);
+        Cast(x, data[32], RoundMode::CAST_NONE, 32, H, {1,1,4,8});
+        Cast(w, wt, RoundMode::CAST_NONE, H);
+        PipeBarrier<PIPE_V>();
+        Brcb(bg, w, H / 8, {1, 8});
+        PipeBarrier<PIPE_V>();
+        Mul(x, x, bg, 32, H, {1, 1, 0, 4, 4, 1});
+        PipeBarrier<PIPE_V>();
+        Cast(data[32], x, RoundMode::CAST_RINT, 32, H, {1,1,8,4});
+        if constexpr (reverse) {
+            PipeBarrier<PIPE_V>();
+            Cast(x, data, RoundMode::CAST_NONE, W);
+            WaitFlag<HardEvent::MTE2_S>(slot);
+        }
+        SetFlag<HardEvent::V_MTE3>(slot);
+        WaitFlag<HardEvent::V_MTE3>(slot);
+        if constexpr (reverse) {
+            for (int i = 0; i < B; i++) {
+                uint32_t row = idx.GetValue(i);
+                if (row < limit)
+                    DataCopy(dst[row * 512], x[i * 512], 512);
+            }
+        } else {
+            for (int h = 0; h < 4; h++) {
+                uint32_t base = off + h * width * 64;
+                DataCopy(k[base], data[h * 128], {B, 4, 28, 0});
+                DataCopy(v[base], data[h * 128 + 64], {B, 4, 28, 0});
+            }
+        }
+        if (j + 2 * stride < 64 * width)
+            SetFlag<HardEvent::MTE3_MTE2>(slot);
+    }
+    PipeBarrier<PIPE_ALL>();
+    if constexpr (reverse)
+        SetAtomicNone();
+}
+} // namespace head_major
+
+extern "C" __global__ __aicore__ void expand_heads(
+    GM_ADDR k, GM_ADDR v, GM_ADDR scale, GM_ADDR ids, GM_ADDR rows, uint32_t width, uint32_t n) {
+    head_major::transfer<false>(k, v, scale, ids, rows, width, n);
+}
+
+extern "C" __global__ __aicore__ void merge_heads(
+    GM_ADDR k, GM_ADDR v, GM_ADDR scale, GM_ADDR ids, GM_ADDR rows, uint32_t width, uint32_t n) {
+    head_major::transfer<true>(k, v, scale, ids, rows, width, n);
+}

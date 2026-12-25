@@ -319,6 +319,33 @@ def check_seams(card):
         assert not changes
 
 
+def check_ledger_heads():
+    """Cover half-filled work groups, repeated producers and positional scaling."""
+    import scatter57
+    from .stream_bank import gather
+
+    # Dyadic inputs make these sums exact regardless of atomic arrival order.
+    for width in (64, 576, 8256):
+        n = width + 201
+        idx = torch.arange(64 * width, device="npu", dtype=torch.int32) % n
+        idx[::97] = 0
+        kv = torch.randint(-8, 9, (n, 512), device="npu").bfloat16()
+        right = (
+            torch.randint(0, 9, (64, width, 4, 1), device="npu").float() / 8
+        ).bfloat16()
+        k, v = scatter57.expand_heads(kv, idx, right)
+        ref_k, ref_v = gather(kv, idx, width, right)
+        for x, ref in ((k, ref_k), (v, ref_v)):
+            assert torch.equal(x, ref.view(64, width, 4, 64).transpose(1, 2))
+        actual = scatter57.merge_heads(k, v, right, idx, n)
+        expected = scatter57.scatter(ref_k, ref_v, right, idx, n)
+        assert torch.equal(actual, expected)
+        print(
+            json.dumps({"case": "ledger_heads", "width": width, "exact": True}),
+            flush=True,
+        )
+
+
 def check_direct(card):
     """Check every mask bit including the partial final stripe, then
     compare current and historical code gradients against the packed table.
@@ -398,6 +425,7 @@ def check_direct(card):
 if __name__ == "__main__":
     if sys.argv[2] == "direct":
         check_direct(int(sys.argv[1]))
+        check_ledger_heads()
         sys.exit(0)
     if sys.argv[2] == "seams":
         check_seams(int(sys.argv[1]))

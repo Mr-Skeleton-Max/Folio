@@ -51,8 +51,11 @@ class Reuse(History):
         t.put(1, kv)
         if len(g.prev):
             kv = torch.cat((t.get(1, g.prev), kv), 0)
+        direct = getattr(t, "matrix_replay", False) == "direct"
         if t.reverse and t.late:
-            if hasattr(t, "banks"):
+            if direct:
+                from kernels.ascend.train.stream_bank import HeadLate as Late
+            elif hasattr(t, "banks"):
                 from kernels.ascend.train.stream_bank import LedgerLate as Late
             else:
                 from late56 import Late
@@ -67,7 +70,14 @@ class Reuse(History):
                 g.mask,
                 *(x.to(qq.device, non_blocking=True) for x in data),
             )
-        if hasattr(t, "banks") and not t.reverse:
+        # For the 31 prefix tiles at 1M, use the same per-head layout as
+        # backward. Only the short query and output need a transpose.
+        head_major = direct and not t.reverse
+        if head_major:
+            import scatter57
+
+            kk, vv = scatter57.expand_heads(kv, g.flat.int().contiguous(), g.right)
+        elif hasattr(t, "banks") and not t.reverse:
             from kernels.ascend.train.stream_bank import gather
 
             kk, vv = gather(kv, g.flat, g.width, g.right)
@@ -88,17 +98,19 @@ class Reuse(History):
                 t.saved_attention = {}
                 t.saved_size = 0
             y, mx, den = torch_npu.npu_fusion_attention(
-                qq,
+                scatter57.heads(qq) if head_major else qq,
                 kk,
                 vv,
                 4,
-                "BSH",
+                "BNSD" if head_major else "BSH",
                 atten_mask=g.mask,
                 scale=0.125,
                 keep_prob=1.0,
                 sparse_mode=1,
                 inner_precise=1,
             )[:3]
+            if head_major:
+                y = y.transpose(1, 2).reshape_as(qq)
             data = []
             for src in (y, mx, den):
                 dest = t.checkpoint(src)

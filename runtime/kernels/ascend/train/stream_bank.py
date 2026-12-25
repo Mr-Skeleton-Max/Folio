@@ -23,6 +23,10 @@ def gather(kv, flat, width, right):
     return k, v
 
 
+class HeadLate(Late):
+    backward = staticmethod(scatter57.backward_heads)
+
+
 class LedgerLate(Late):
     @staticmethod
     def backward(ctx, dy):
