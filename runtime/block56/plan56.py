@@ -25,7 +25,10 @@ class Prefetch:
         # recorded in the forward pass but not yet compacted.
         torch.npu.set_device(self.tau.device)
         work = self.reads.pop(s, {})
-        local, old = compact(self.data[1, s], self.scratch, s, self.n)
+        if getattr(self, "direct_codes", False):
+            local, old = None, ()
+        else:
+            local, old = compact(self.data[1, s], self.scratch, s, self.n)
         if len(old) and (1, "code") in self.states:
             work[1, "code"] = old
         result = {}
@@ -45,7 +48,9 @@ class Prefetch:
         super().begin(s, reverse)
         if reverse and s:
             t = time.perf_counter()
-            tag, self.ready, self.blobs[1, s], evt = self.next.result()
+            tag, self.ready, blob, evt = self.next.result()
+            if blob[0] is not None:
+                self.blobs[1, s] = blob
             assert tag == s
             self.next = None
             torch.npu.current_stream().wait_event(evt)

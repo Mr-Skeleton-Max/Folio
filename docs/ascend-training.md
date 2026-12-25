@@ -127,6 +127,60 @@ A second, single-board diagnostic kept all activations on the device. At 32k the
 
 For length scaling within the standard streaming policy, the 1M endpoint below retains 87.0% of its matched 32k baseline. As a separate comparison across implementations, 57,071 at 1M is 29.9% of the specialized 8k rate above.
 
+### Direct replay over continuous sequences
+
+With the same 8 GiB device history limit, `direct` raises 1M training throughput from **74,194 to 83,492 tokens/s** (+12.5%) on a single 910B3. Peak tensor allocation changes from 18.73 to 17.62 GiB. At 1M it retains 65.2% of the single-tile 32k rate and 76.3% of the two-tile 64k rate. Against the specialized 8k implementation above, it reaches 43.8%.
+
+[Per-step records and checks](validation/train-910b3-direct.jsonl) · [Previous run](validation/train-910b3-matrix.jsonl) · [Candidate matching](../runtime/kernels/ascend/train/match.cpp) · [Replay](../runtime/kernels/ascend/train/stream_matrix.py)
+
+![Throughput and live device tensor memory by sequence length](validation/train-910b3-direct.png)
+
+| Length | Matrix tok/s | Direct tok/s | Speed ratio | Direct vs 32k | Matrix GiB | Direct GiB |
+|---|---:|---:|---:|---:|---:|---:|
+| 32k | 126,396 | 127,992 | 1.01× | 100.0% | 6.55 | 6.59 |
+| 64k | 96,272 | 109,401 | 1.14× | 85.5% | 7.23 | 7.31 |
+| 128k | 89,314 | 99,207 | 1.11× | 77.5% | 8.30 | 8.29 |
+| 256k | 84,404 | 96,467 | 1.14× | 75.4% | 10.17 | 9.93 |
+| 512k | 79,356 | 92,622 | 1.17× | 72.4% | 13.29 | 12.79 |
+| 768k | 75,920 | 89,016 | 1.17× | 69.5% | 16.08 | 15.38 |
+| 1M | 74,194 | 83,492 | 1.13× | 65.2% | 18.73 | 17.62 |
+
+**What changed.** A host worker maintains the chronological candidate queue while the accelerator computes sliding-window layers. The matcher addresses historical codes by absolute row and accumulates their gradients directly into FP32 history. This removes per-tile remapping, gathering and concatenation of historical codes. The BF16 representation exactly stores the quantized codes (integer multiples of 1/256 between −127/256 and 127/256). If the two code histories and their gradients do not fit, the engine falls back to compact routing. A single tile routes on device and needs no history bank.
+
+During replay the lower block reuses the forward slots and recalculates their confidence against all candidates. A single kernel builds Ledger visibility from position and expiry. Native command groups now submit projection, normalization, feed-forward and alignment operations over 32k tiles.
+
+**Timing.** The same two boards, length order, warmup rule and timed input digests as the matrix run below give 84,148 and 82,846 tokens/s at 1M. The table pools tokens over summed single-board times. Each update includes all next-token targets across tile boundaries, both passes, gradient clipping, AdamW and synchronization. The 32k and 1M endpoints include respectively five and three timed updates per board. Each interior length includes three timed updates on one board. Step zero, pilots and instrumented probes are separate from these rates.
+
+One uninterrupted 1M update takes 12.56 s on average. A separate synchronized probe on card 0 measured 3.90 s for the 31 prefix tiles, 0.31 s for the final tile and 8.20 s for prefix replay and backward, averaged over two updates after warmup. The previous probe measured 4.85, 0.42 and 9.45 s respectively. The probe excludes clipping and AdamW.
+
+**Budget.** The limit covers device history values and gradients. Other tensors contribute to peak allocation. Host memory holds candidate IDs, residual bridges and any history families outside the budget. Each 1M case uses the same three timed inputs. The wait column measures explicit stalls for host gradient merging. Other host operations can overlap accelerator work.
+
+| Board | History limit (GiB) | Tokens/s | Peak (GiB) | Merge wait (ms/step) |
+|---|---:|---:|---:|---:|
+| 0 | 5.25 | 70,258 | 15.08 | 644.11 |
+| 0 | 8 | 84,148 | 17.62 | 0.56 |
+| 1 | 6.75 | 82,815 | 16.40 | 0.54 |
+| 1 | 8 | 82,846 | 17.61 | 3.21 |
+| 1 | 8.5 | 87,664 | 17.87 | 0.59 |
+
+In a separate 8 GiB pilot on board 1, the same inputs reached 87,735 tokens/s. The 8.5 GiB result lies within the run-to-run variation at 8 GiB.
+
+At 1M the two address-code and FP32 gradient arrays require 2,790 MiB in total. Two sets of historical reader KV and their BF16 gradients add 3,968 MiB. The 6.75 GiB limit admits both sets. At 5.25 GiB, both reader gradient arrays reside on the host.
+
+**Checks.** Across 10 fixed-weight comparisons with `deep`, all 21,233,664 page slots agreed. These counts include repeated inputs and checks with reduced budgets. Maximum loss difference was 9.5e-07, minimum gradient cosine 0.9999992 and maximum relative gradient error 0.124%. At 1M with the 8 GiB limit, relative gradient error was 0.0199%. Separate checks matched visibility at four widths, candidate scores and fixed-slot confidence exactly. Six 8k regression inputs preserved every selected page.
+
+```bash
+# From runtime with CANN loaded and released training assets installed
+source env.sh
+bash kernels/ascend/train/build.sh
+python -m kernels.ascend.train.verify 0 direct
+python -m kernels.ascend.train.verify 0 folio tiled 6
+python -m kernels.ascend.train.stream 0 folio check-direct 64 1 0
+python -m kernels.ascend.train.stream 0 folio check-direct 1024 1 8192
+python -m kernels.ascend.train.stream 0 folio direct 32 6 8192
+python -m kernels.ascend.train.stream 0 folio direct 1024 4 8192
+```
+
 ### Matrix readers over continuous sequences
 
 The `matrix` training path reaches **126,396 tokens/s at 32k** and **74,194 at 1M** per 910B3. Both lengths use one uninterrupted sequence and one gradient update. The 1M rate is 58.7% of 32k, 77.1% of 64k and 38.9% of the specialized 8k measurement above. The earlier `bank` path retained 87.0% against a slower 32k baseline. All three paths remain available.

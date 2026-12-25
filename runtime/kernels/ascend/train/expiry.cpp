@@ -135,3 +135,47 @@ extern "C" __global__ __aicore__ void expire_pair(GM_ADDR raw, GM_ADDR by, GM_AD
     DataCopy(Y[j], now, R);
     PipeBarrier<PIPE_ALL>();
 }
+
+// One pass over the visibility matrix. Each core reuses 8k lifetimes
+// for eight adjacent queries and writes bool bytes directly.
+extern "C" __global__ __aicore__ void stream_mask(GM_ADDR positions, GM_ADDR ends, GM_ADDR dst,
+                                                  GM_ADDR a, GM_ADDR b, GM_ADDR c, GM_ADDR d,
+                                                  GM_ADDR e, uint32_t width, uint32_t start) {
+    constexpr int W = 8192;
+    TPipe pipe;
+    TBuf<QuePosition::VECCALC> buf;
+    pipe.InitBuffer(buf, 132 * 1024);
+    auto pos = buf.Get<float>(), last = pos[W];
+    auto bit = last[W].ReinterpretCast<uint8_t>(), other = bit[W / 8];
+    auto one = other[W / 8].ReinterpretCast<half>(), tmp = one[W];
+    auto out = tmp[W].ReinterpretCast<uint8_t>();
+    GlobalTensor<float> X, Y;
+    GlobalTensor<uint8_t> Z;
+    X.SetGlobalBuffer((__gm__ float *)positions);
+    Y.SetGlobalBuffer((__gm__ float *)ends);
+    Z.SetGlobalBuffer((__gm__ uint8_t *)dst);
+    Duplicate(one, (half)1, W);
+    for (int q = GetBlockIdx() * 8; q < 32768; q += 8 * GetBlockNum()) {
+        for (int off = 0; off < int(width); off += W) {
+            int m = width - off > W ? W : width - off;
+            int i = (q / 512) * width + off;
+            DataCopy(pos, X[i], m);
+            DataCopy(last, Y[i], m);
+            PipeBarrier<PIPE_ALL>();
+            for (int j = q; j < q + 8; j++) {
+                CompareScalar(bit, pos, (float)(j + int(start)), CMPMODE::GT, m);
+                CompareScalar(other, last, (float)(j + int(start)), CMPMODE::LT, m);
+                PipeBarrier<PIPE_V>();
+                Or(bit.ReinterpretCast<uint16_t>(), bit.ReinterpretCast<uint16_t>(),
+                   other.ReinterpretCast<uint16_t>(), (m + 511) / 512 * 32);
+                PipeBarrier<PIPE_V>();
+                Select(tmp, bit, one, (half)0, SELMODE::VSEL_TENSOR_SCALAR_MODE, m);
+                PipeBarrier<PIPE_V>();
+                Cast(out, tmp, RoundMode::CAST_NONE, m);
+                PipeBarrier<PIPE_ALL>();
+                DataCopy(Z[j * width + off], out, m);
+                PipeBarrier<PIPE_ALL>();
+            }
+        }
+    }
+}

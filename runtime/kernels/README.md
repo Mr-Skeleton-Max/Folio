@@ -128,7 +128,10 @@ From runtime with CANN loaded, run `source env.sh` and `bash build.sh ascend`. T
 | Check 64k replay against the reference | `python -m kernels.ascend.train.stream 0 folio check 64 2` |
 | Check convolution gradients and 32k routing | `python -m kernels.ascend.train.verify 0 seams` |
 | Check matrix replay against the reference | `python -m kernels.ascend.train.stream 0 folio check-matrix 128 1` |
-| Continuous training at 1M, 8 GiB history budget | `python -m kernels.ascend.train.stream 0 folio matrix 1024 4 8192` |
+| Check direct candidate gradients, fixed slots and Ledger visibility | `python -m kernels.ascend.train.verify 0 direct` |
+| Check direct replay against the reference | `python -m kernels.ascend.train.stream 0 folio check-direct 1024 1 8192` |
+| Continuous training at 1M, 8 GiB history budget | `python -m kernels.ascend.train.stream 0 folio direct 1024 4 8192` |
+| Previous matrix replay at 1M | `python -m kernels.ascend.train.stream 0 folio matrix 1024 4 8192` |
 | Earlier fused replay at 1M | `python -m kernels.ascend.train.stream 0 folio deep 1024 4` |
 | Published SSD speed intervals, 8k to 1M | `python kernels/ascend/ssd/measure_scan.py 0 1024` |
 | Earlier SSD path and free generation | `python block65/serve.py 0 folio free 1024` |
@@ -137,7 +140,9 @@ From runtime with CANN loaded, run `source env.sh` and `bash build.sh ascend`. T
 | Compact device directory control | `python kernels/ascend/directory/measure71.py 1024` |
 | 128k precision controls | `python kernels/ascend/codec/check73.py 0 0-16 1-8 1-4` |
 
-The [matrix replay measurements](../../docs/ascend-training.md#matrix-readers-over-continuous-sequences) cover complete updates at 32k through 1M. The optional final argument sets the device history budget in MiB. Model state, temporary buffers and active tile allocations are additional. Use `bank` for the previous activation offload policy.
+The [direct replay measurements](../../docs/ascend-training.md#direct-replay-over-continuous-sequences) compare complete updates with [matrix replay](../../docs/ascend-training.md#matrix-readers-over-continuous-sequences) at 32k through 1M. The optional final argument sets the device history budget in MiB. Model state, temporary buffers and active tile allocations are additional. Use `bank` for the previous activation offload policy.
+
+For a custom training loop with the two-block Folio model, call `kernels.ascend.train.stream.backward(net, raw, None, True, 8192, matrix="direct")` between gradient clearing and clipping. It returns the loss and replay tape with gradients already accumulated. Supply a flat CPU int64 token tensor in complete 32k tiles with final routing enabled. Perform one optimizer update per sequence and release the tape before the next sequence.
 
 Use a new directory for each reader profile. The [8k training results](../../docs/ascend-training.md) separate the 64-slot budget from the first 1,250 updates with wider candidate lists.
 

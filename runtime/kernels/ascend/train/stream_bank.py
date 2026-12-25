@@ -49,8 +49,12 @@ class Cached(Prefetch):
         self.admit = set()
         self.host_adjoint_bytes = 0
         left = self.limit
+        self.direct_codes = (
+            getattr(self, "direct_codes", False) and left >= 2 * self.cut * 240 * 6
+        )
+        self.code_dtype = torch.bfloat16 if self.direct_codes else torch.int8
         for key, cost in (
-            ("code", self.cut * 240 * (1 + 4)),
+            ("code", self.cut * 240 * ((2 if self.direct_codes else 1) + 4)),
             ("read", self.cut * 512 * 2),
             ("read_grad", self.cut * 512 * 2),
             ("state", self.total_live * 480 * (4 + 4)),
@@ -73,7 +77,7 @@ class Cached(Prefetch):
         if not self.s and not self.reverse:
             size = self.total_live if compact else self.cut
             shape = size, x.numel() // self.n
-            dtype = torch.int8 if key == "code" else x.dtype
+            dtype = self.code_dtype if key == "code" else x.dtype
             buf = x.new_empty(shape, dtype=dtype)
             self.used += buf.nbytes
             if key == "read" and (self.block, "read_grad") not in self.admit:
@@ -102,7 +106,11 @@ class Cached(Prefetch):
             if not g.is_cpu:
                 self.received -= g.nbytes
         else:
-            v = (x * 256).round().to(torch.int8) if key == "code" else x
+            v = (
+                (x * 256).round().to(torch.int8)
+                if key == "code" and not self.direct_codes
+                else x
+            )
             buf.narrow(0, start, len(x)).copy_(v.detach())
 
     def get(self, key, indices=None):
@@ -115,7 +123,7 @@ class Cached(Prefetch):
         sel = ids.to(bank.device, non_blocking=True)
         y = bank.index_select(0, sel)
         if key == "code":
-            y = y.float() / 256
+            y = y.float() if self.direct_codes else y.float() / 256
         if torch.is_grad_enabled():
             y.requires_grad_(True)
             if grad.is_cpu:

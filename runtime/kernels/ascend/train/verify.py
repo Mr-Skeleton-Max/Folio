@@ -6,7 +6,6 @@ import sys
 import numpy as np
 import torch
 import torch.nn.functional as F
-
 from stack import setup
 
 from .bench import model
@@ -304,7 +303,86 @@ def check_seams(card):
         assert not changes
 
 
+def check_direct(card):
+    """Check every mask bit including the partial final stripe, then
+    compare current and historical code gradients against the packed table.
+    """
+    from .address import ActiveMatch, StreamRank
+    from .native import launch
+    from .stream_matrix import ROWS, DirectMatch, FixedRank
+
+    setup(card)
+    torch.manual_seed(3501)
+    for width, start in ((576, 0), (8192, 32768), (8256, 1015808), (22656, 491520)):
+        q = torch.arange(start, start + ROWS, device="npu", dtype=torch.float32).view(
+            64, 512, 1
+        )
+        pos = torch.randint(
+            start - 4096, start + ROWS, (64, width), device="npu"
+        ).float()
+        ends = pos + torch.randint(64, 8192, (64, width), device="npu").float()
+        ends[:, ::53] = -1
+        ref = (pos[:, None] > q) | (ends[:, None] < q)
+        mask = torch.empty_like(ref)
+        launch("stream_mask", (pos, ends, mask), width, start)
+        assert torch.equal(mask, ref)
+        print(
+            json.dumps(
+                {
+                    "case": "visibility",
+                    "width": width,
+                    "bits": mask.numel(),
+                    "exact": True,
+                }
+            ),
+            flush=True,
+        )
+        del mask, ref
+    t = torch.randint(-127, 128, (ROWS * 3, 240), device="npu").float() / 256
+    ids = (
+        torch.randint(-ROWS, 2 * ROWS, (1, ROWS, 64), device="npu")
+        .float()
+        .clamp_min(-1)
+    )
+    ids[:, ::11] = -1
+    ids[:, 1::11, :3] = ROWS - 1
+    code = t[:ROWS].bfloat16()
+    g = torch.zeros_like(t[:ROWS])
+    t.requires_grad_()
+    ref = ActiveMatch.apply(t, ids)
+    cur = DirectMatch.apply(t[ROWS:], ids, (code, g), ROWS)
+    assert torch.equal(ref, cur)
+    dy = torch.randn_like(ref)
+    (a,) = torch.autograd.grad(ref, t, dy)
+    (b,) = torch.autograd.grad(cur, t, dy)
+    b[:ROWS] = g
+    err = float((a - b).norm() / a.norm())
+    assert err < 1e-5
+    print(
+        json.dumps({"case": "absolute", "rel": err, "exact_scores": True}), flush=True
+    )
+    prior = torch.randn(1, ROWS, 3, device="npu")
+    gate = torch.randn(3, 3, device="npu")
+    # Force a different selection than the score order.
+    slots = torch.tensor([6, 2, 4, -1], device="npu").expand(1, ROWS, -1).clone()
+    slots.masked_fill_(ids.gather(-1, slots.clamp_min(0)) < 0, -1)
+    args = [v.detach().requires_grad_() for v in (cur, prior, gate, gate[0, 0])]
+    x, s, _ = StreamRank.apply(*args, ids, slots)
+    y, h, _ = FixedRank.apply(*args, ids, slots)
+    dc = torch.randn_like(s) * (x >= 0)
+    r = torch.autograd.grad(s, args, dc)
+    z = torch.autograd.grad(h, args, dc)
+    err = max(float((a - b).norm() / a.norm().clamp_min(1)) for a, b in zip(r, z))
+    assert torch.equal(x, y) and torch.equal(s, h) and err < 2e-5
+    print(
+        json.dumps({"case": "fixed", "rel": err, "exact_confidence": True}), flush=True
+    )
+
+
 if __name__ == "__main__":
+    if sys.argv[2] == "direct":
+        check_direct(int(sys.argv[1]))
+        sys.exit(0)
     if sys.argv[2] == "seams":
         check_seams(int(sys.argv[1]))
         sys.exit(0)

@@ -112,12 +112,20 @@ def finish_block(tape, m, h, raw, keys, history, ask, embedding=None):
             host = torch.empty(wr.shape, dtype=wr.dtype, pin_memory=True)
             host.copy_(wr, non_blocking=True)
             ticket = torch.npu.current_stream().record_event()
+    direct = getattr(tape, "direct_codes", False)
     for i in range(2, 5):
+        if direct and i == (2 if tape.reverse else 3):
+            chosen, conf = stream_matrix.select(tape, m, encoded)
         layer = m.net.layers[i]
         layout = History(tape, i)
         h = stream_matrix.attention(layer, h, layout) if matrix else layer(h, layout)
     layer = m.net.layers[-1]
-    if getattr(tape, "fused_replay", False):
+    if matrix == "direct":
+        from kernels.ascend.train.queued import project
+
+        a, k, v = project(layer, h, tape.common["cs"])
+        k = k.flatten(2)
+    elif getattr(tape, "fused_replay", False):
         from kernels.ascend.train.projections import READER, project
 
         a, k, v = project(layer, h, READER, None, tape.common["cs"])
@@ -134,7 +142,8 @@ def finish_block(tape, m, h, raw, keys, history, ask, embedding=None):
     kv = torch.cat((k, v), -1)[0]
     tape.put("read", kv)
     if matrix:
-        chosen, conf = stream_matrix.select(tape, m, encoded)
+        if not direct:
+            chosen, conf = stream_matrix.select(tape, m, encoded)
         if tape.n == tape.length:
             return stream_matrix.read(m, h, a, kv, chosen, conf, tape)
     elif tape.reverse:
@@ -152,7 +161,11 @@ def finish_block(tape, m, h, raw, keys, history, ask, embedding=None):
 
     if not hasattr(tape, "offsets"):
         tape.offsets = np.full(tape.length, -1, np.int32)
-    cold, old = pages(tape)
+    if direct:
+        cold, old = tape.packed_pages.result()
+        del tape.packed_pages
+    else:
+        cold, old = pages(tape)
     if s:
         before = tape.get("read", old)
         kv = torch.cat((before[:64], kv, before[64:]))

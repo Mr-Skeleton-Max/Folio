@@ -31,7 +31,7 @@ namespace {
 // The trainable weights and returned parameter gradients are FP32.
 // Descriptors borrow device storage. All kernels run in queue order on one stream.
 using B = uint16_t *;
-constexpr int L = 8192, C = 256, N = C * L;
+constexpr int C = 256;
 struct Desc {
     aclTensor *p;
     Desc(const Desc &) = delete;
@@ -72,15 +72,16 @@ void check(int rc, const char *name) {
     if (rc)
         throw std::runtime_error(std::string(name) + ":" + std::to_string(rc));
 }
-struct Op {
+template <int L> struct BlockOp {
+    static constexpr int N = C * L;
     aclrtStream s;
     void *work;
     aclScalar *one;
-    Op(aclrtStream a, void *w) : s(a), work(w) {
+    BlockOp(aclrtStream a, void *w) : s(a), work(w) {
         float unit = 1;
         one = aclCreateScalar(&unit, ACL_FLOAT);
     }
-    ~Op() {
+    ~BlockOp() {
         aclDestroyScalar(one);
     }
     template <typename A, typename F, typename... Args>
@@ -475,7 +476,7 @@ struct Op {
         }
     }
 
-    void lowrank(B *p, const Pack *fn) {
+    void lowrank(B *p, const Pack *fn, bool fixed) {
         constexpr int rows = L * 64;
         auto dots = p[0], prior = p[1], par = p[2], ids = p[3], out = p[4], tape = p[5];
         F sims = (F)p[6], wide = sims + 3 * rows, gate = wide + 8 * rows, arg = gate + 24,
@@ -505,7 +506,7 @@ struct Op {
         Desc scores(logits, {L, 64}, ACL_FLOAT), lh(logp, {L, 64}, ACL_FLOAT);
         submit("confidence", aclnnLogSoftmaxGetWorkspaceSize, aclnnLogSoftmax, scores.p,
                int64_t(-1), lh.p);
-        check(fn[2](40, s, dots, ids, loc, logp, out, dots, dots, dots, L, 0), "choose");
+        check(fn[2](40, s, dots, ids, loc, logp, out, dots, dots, dots, L, fixed), "choose");
         Desc hp(prob, {L, 64}, ACL_FLOAT), sa(sig, {L, 64}, ACL_FLOAT);
         submit("probs", aclnnExpGetWorkspaceSize, aclnnExp, lh.p, hp.p);
         submit("slope", aclnnSigmoidGetWorkspaceSize, aclnnSigmoid, x.p, sa.p);
@@ -562,10 +563,17 @@ struct Op {
         }
     }
 };
+using Op = BlockOp<8192>;
 } // namespace
 extern "C" int train_block(B *args, int count, int h, int flags, void *launch) {
     try {
         constexpr int arities[] = {6, 8, 23, 30, 23, 30, 23, 30, 10, 11, 7, 8, 9, 10};
+        const bool wide = flags >= 16;
+        if (wide) {
+            flags -= 16;
+            if (flags != 0 && flags != 1 && flags != 8 && flags != 9 && flags != 12 && flags != 13)
+                return -1;
+        }
         if (flags < 0 || flags > 13 || !launch || count != arities[flags] || (h != 704 && h != 576))
             return -1;
         std::array<B, 30> p{};
@@ -575,6 +583,16 @@ extern "C" int train_block(B *args, int count, int h, int flags, void *launch) {
         cmd.Name("FolioTrainLayer")
             .SetCustomHandler([=]() mutable -> int {
                 try {
+                    if (wide) {
+                        BlockOp<32768> op(s, p[count - 1]);
+                        if (flags < 2)
+                            op.pre(p.data(), flags & 1);
+                        else if (flags < 10)
+                            op.post(p.data(), h, flags & 1);
+                        else
+                            op.front(p.data(), true, flags & 1, nullptr);
+                        return 0;
+                    }
                     Op op(s, p[count - 1]);
                     if (flags < 2)
                         op.pre(p.data(), flags & 1);
@@ -603,14 +621,14 @@ extern "C" int train_block(B *args, int count, int h, int flags, void *launch) {
 // the same stream. Copy the pointer arrays before OpCommand queues its work.
 extern "C" int train_group(B *args, int count, int op, Op::Pack *kernels, int functions) {
     try {
-        constexpr int inputs[] = {11, 14, 14, 22, 10, 18, 10, 15, 10, 15, 10, 15, 8};
-        constexpr int launches[] = {5, 4, 8, 8, 5, 5, 1, 1, 1, 1, 1, 1, 4};
+        constexpr int inputs[] = {11, 14, 14, 22, 10, 18, 10, 15, 10, 15, 10, 15, 8, 8};
+        constexpr int launches[] = {5, 4, 8, 8, 5, 5, 1, 1, 1, 1, 1, 1, 4, 4};
         int tile = op >= 14 ? (op - 12) / 2 : 0;
         if (tile > 4)
             return -1;
         if (tile)
             op &= 1;
-        if (op < 0 || op > 12 || count != inputs[op] || functions != launches[op])
+        if (op < 0 || op > 13 || count != inputs[op] || functions != launches[op])
             return -1;
         std::array<B, 22> p{};
         std::array<Op::Pack, 8> fn{};
@@ -641,7 +659,7 @@ extern "C" int train_group(B *args, int count, int op, Op::Pack *kernels, int fu
                         run.inject(p.data(), back, op >= 10);
                         break;
                     case 6:
-                        run.lowrank(p.data(), fn.data());
+                        run.lowrank(p.data(), fn.data(), back);
                         break;
                     }
                     return 0;

@@ -57,6 +57,14 @@ def check(x, dt, *shape):
         raise ValueError(f"expected {shape} {dt}, got {x.shape} {x.dtype}")
 
 
+def rows(x):
+    n = x.size(1)
+    if n not in (L, 4 * L):
+        raise ValueError("expected 8k or 32k rows")
+    check(x, torch.bfloat16, 1, n, COL)
+    return n
+
+
 def check_input(x, g, w):
     check(x, torch.bfloat16, 1, L, COL)
     check(g, torch.float32, COL)
@@ -77,21 +85,25 @@ def check_output(w, g, gate, down):
 class Pre(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, g, w):
-        check_input(x, g, w)
-        buf = x.new_empty(N + 3 * COL**2 + 2 * L + COL)
-        raw = x.new_empty((1, L, 768))
-        submit(0, 704, x, buf, g, w, raw)
+        n = rows(x)
+        check(g, torch.float32, COL)
+        check(w, torch.float32, 3 * COL, COL)
+        buf = x.new_empty(n * COL + 3 * COL**2 + 2 * n + COL)
+        raw = x.new_empty((1, n, 768))
+        submit(0 + (16 if n != L else 0), 704, x, buf, g, w, raw)
+        ctx.rows = n
         ctx.save_for_backward(x, buf)
         return raw
 
     @staticmethod
     def backward(ctx, dy):
         x, buf = ctx.saved_tensors
+        n = ctx.rows
         dx = torch.empty_like(x)
         dg = fp(x, COL)
         dw = fp(x, 768, COL)
-        tmp = x.new_empty(N + 3 * COL**2)
-        submit(1, 704, x, buf, dy.contiguous(), dx, dg, dw, tmp)
+        tmp = x.new_empty(n * COL + 3 * COL**2)
+        submit(1 + (16 if n != L else 0), 704, x, buf, dy.contiguous(), dx, dg, dw, tmp)
         return dx, dg, dw
 
 
@@ -203,13 +215,14 @@ def block(layer, x, kind, coeff, mask, causal=False):
 class Post(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, a, w, g, d, b):
-        check(x, torch.bfloat16, 1, L, COL)
-        check(a, torch.bfloat16, 1, L, COL)
+        n = rows(x)
+        check(a, torch.bfloat16, 1, n, COL)
         h = check_output(w, g, d, b)
-        buf = x.new_empty(2 * N + 3 * L * h + COL**2 + 3 * COL * h + COL + 2 * L)
+        buf = x.new_empty(2 * n * COL + 3 * n * h + COL**2 + 3 * COL * h + COL + 2 * n)
         out = torch.empty_like(x)
         tmp = torch.empty_like(x)
-        submit(8, h, a, buf, x, w, g, d, b, out, tmp)
+        submit(8 + (16 if n != L else 0), h, a, buf, x, w, g, d, b, out, tmp)
+        ctx.rows = n
         ctx.save_for_backward(a, buf)
         ctx.h = h
         return out
@@ -218,21 +231,36 @@ class Post(torch.autograd.Function):
     def backward(ctx, dy):
         a, buf = ctx.saved_tensors
         h = ctx.h
+        n = ctx.rows
         dx = torch.empty_like(a)
         da = torch.empty_like(a)
         dw = fp(a, COL, COL)
         dg = fp(a, COL)
         dd = fp(a, 2 * h, COL)
         db = fp(a, COL, h)
-        tmp = a.new_empty(2 * COL * h + 3 * L * h)
-        submit(9, h, a, buf, dy.contiguous(), dx, da, dw, dg, dd, db, tmp)
+        tmp = a.new_empty(2 * COL * h + 3 * n * h)
+        submit(
+            9 + (16 if n != L else 0),
+            h,
+            a,
+            buf,
+            dy.contiguous(),
+            dx,
+            da,
+            dw,
+            dg,
+            dd,
+            db,
+            tmp,
+        )
         return dx, da, dw, dg, dd, db
 
 
-def project(layer, x):
+def project(layer, x, cs=None):
     raw = Pre.apply(x, layer.attn, layer.qkv.weight)
     params = torch.cat((layer.q.bfloat16(), layer.k.bfloat16()))
-    cs = pr.coefficients(L, x.device)
+    if cs is None:
+        cs = pr.coefficients(L, x.device)
     return pr._Packed.apply(raw, params, cs, cs, pr.READER)
 
 
@@ -279,26 +307,30 @@ class Taps(torch.autograd.Function):
 class Align(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, g, w, b):
-        check(x, torch.bfloat16, 1, L, COL)
+        n = rows(x)
         check(g, torch.float32, COL)
         check(w, torch.float32, 96, COL)
         check(b, torch.float32, 2, COL)
-        buf = x.new_empty(COL + L * 2 + N + COL * 98)
-        q = fp(x, 1, L, 96)
-        a = fp(x, 1, L, 2)
-        submit(12, 704, x, buf, g, w, b, q, a, x.new_empty(L * 96))
+        buf = x.new_empty(COL + n * 2 + n * COL + COL * 98)
+        q = fp(x, 1, n, 96)
+        a = fp(x, 1, n, 2)
+        submit(
+            12 + (16 if n != L else 0), 704, x, buf, g, w, b, q, a, x.new_empty(n * 96)
+        )
+        ctx.rows = n
         ctx.save_for_backward(x, buf)
         return q, a
 
     @staticmethod
     def backward(ctx, dq, da):
         x, buf = ctx.saved_tensors
+        n = ctx.rows
         dx = torch.empty_like(x)
         dg = fp(x, COL)
         dw = fp(x, 96, COL)
         db = fp(x, 2, COL)
         submit(
-            13,
+            13 + (16 if n != L else 0),
             704,
             x,
             buf,
@@ -308,7 +340,7 @@ class Align(torch.autograd.Function):
             dg,
             dw,
             db,
-            x.new_empty(3 * N + COL * 96),
+            x.new_empty(3 * n * COL + COL * 96),
         )
         return dx, dg, dw, db
 

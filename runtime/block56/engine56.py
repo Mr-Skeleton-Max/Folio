@@ -98,6 +98,7 @@ def backward_stream(
                     )
                 ):
                     limit = bank_bytes
+                    direct_codes = getattr(net, "matrix_replay", False) == "direct"
                     gather = mode != "merge"
                     late = mode in ("late", "flow")
                     async_send = mode == "flow"

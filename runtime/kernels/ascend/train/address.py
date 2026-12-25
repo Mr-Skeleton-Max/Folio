@@ -182,7 +182,7 @@ class LowerRank(Rank):
 
 class FusedLowerRank(LowerRank):
     @staticmethod
-    def forward(ctx, dots, prior, gate, thr, ids, return_slots=False):
+    def forward(ctx, dots, prior, gate, thr, ids, return_slots=False, fixed=None):
         n = dots.shape[1]
         if (
             n not in (8192, 32768)
@@ -199,7 +199,12 @@ class FusedLowerRank(LowerRank):
         params = torch.nn.functional.pad(
             torch.cat((gate.flatten(), thr.view(1))), (0, 6)
         )
-        out = dots.new_empty(1, n, 16)
+        if fixed is not None:
+            if fixed.shape != (1, n, 4):
+                raise ValueError("expected four recorded slots")
+            out = F.pad(fixed.float(), (8, 4))
+        else:
+            out = dots.new_empty(1, n, 16)
         tape = dots.new_empty((n // 16, 6, 16, 64))
         workspace = dots.new_empty(15 * 8192 * 64 + 24)
         # All scores reference the full history. Only independent queries
@@ -207,7 +212,7 @@ class FusedLowerRank(LowerRank):
         for start in range(0, n, 8192):
             tile = slice(start, start + 8192)
             submit(
-                SCORE,
+                SCORE + int(fixed is not None),
                 dots[:, tile],
                 prior[:, tile],
                 params,

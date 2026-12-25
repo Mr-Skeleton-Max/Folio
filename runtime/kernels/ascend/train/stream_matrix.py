@@ -2,6 +2,7 @@
 
 from functools import lru_cache
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 
@@ -126,6 +127,10 @@ class Matrix(torch.autograd.Function):
 
 def read(m, h, a, kv, chosen, conf, tape):
     y, head = Matrix.apply(a, kv, chosen, conf, m.cold, m.offset, m, tape)
+    if tape.matrix_replay == "direct":
+        from .queued import combine
+
+        return combine(m, h, y, head, not tape.block)
     return m.combine(h, y, head)
 
 
@@ -166,6 +171,54 @@ class EncodeTile(torch.autograd.Function):
         return dx, dh, da, None
 
 
+class DirectMatch(torch.autograd.Function):
+    """Use chronological IDs in the BF16 history and write its FP32 adjoint
+    directly on the training stream. Every read targets a strictly older tile
+    or an earlier row in the active tile.
+    """
+
+    @staticmethod
+    def forward(ctx, table, ids, bank, start):
+        past, adj = bank
+        current = table[:ROWS].bfloat16()
+        out = table.new_empty((1, ROWS, 4, 64))
+        ctx.flag = (1 << 31) | start
+        ctx.save_for_backward(table, ids, past, current)
+        ctx.adj = adj
+        launch("match_slots", (table, ids, out, out, past, current), ROWS, ctx.flag)
+        return out
+
+    @staticmethod
+    def backward(ctx, dy):
+        table, ids, past, current = ctx.saved_tensors
+        dx = torch.zeros_like(table)
+        launch(
+            "match_deriv",
+            (table, ids, dx, dy.contiguous(), past, current, ctx.adj),
+            ROWS,
+            ctx.flag,
+        )
+        return dx, None, None, None
+
+
+def ordinals(tape, host, ticket, block, start):
+    import tape53
+
+    torch.npu.set_device(tape.tau.device)
+    if block not in tape.addresses:
+        tape.addresses[block] = np.empty((tape.length, 3), np.int32)
+        tape.queue[block] = np.zeros(81920 * 49 + 16384 * 17, np.int32)
+    addr = tape.addresses[block]
+    out = np.empty((ROWS, 64), np.int32)
+    ticket.synchronize()
+    addr[start : start + ROWS] = host.numpy()
+    if tape53.ordinal()(
+        addr.ctypes.data, tape.queue[block].ctypes.data, out.ctypes.data, start, ROWS
+    ):
+        raise ValueError("bad address")
+    return out
+
+
 def prepare(tape, m, keys, history, ask):
     """Encode now. A single tile routes on device. Longer histories keep
     one ordinal queue on the host through the entire sequence.
@@ -182,7 +235,33 @@ def prepare(tape, m, keys, history, ask):
     wr = torch.stack((b[0], b[1], q[:, 1]), -1).int()
     host = torch.empty(wr.shape, dtype=wr.dtype, pin_memory=True)
     host.copy_(wr, non_blocking=True)
-    return table, query, host, torch.npu.current_stream().record_event()
+    ticket = torch.npu.current_stream().record_event()
+    if getattr(tape, "direct_codes", False):
+        job = tape.prepare.submit(ordinals, tape, host, ticket, tape.block, tape.s)
+        return table, query, job, None
+    return table, query, host, ticket
+
+
+class FixedRank(StreamRank):
+    @staticmethod
+    def forward(ctx, dots, prior, gate, thr, ids, fixed):
+        from .address import FusedLowerRank
+
+        return FusedLowerRank.forward(ctx, dots, prior, gate, thr, ids, True, fixed)
+
+
+def pack_history(tape, record):
+    # Each assignment finishes before the caller changes the tile or block.
+    from host53 import pages
+
+    if record is not None:
+        buf, event = record
+        torch.npu.set_device(tape.tau.device)
+        event.synchronize()
+        key = tape.block, tape.s
+        tape.routes[key] = buf[0].numpy()
+        tape.slots[key] = buf[1].numpy().astype(np.int8)
+    return pages(tape)
 
 
 def select(tape, m, encoded):
@@ -190,7 +269,18 @@ def select(tape, m, encoded):
     table, query, buf, ticket = encoded
     token = tape.block, tape.s
     fixed = None
-    if tape.length == ROWS:
+    direct = getattr(tape, "direct_codes", False)
+    if direct:
+        if not tape.reverse:
+            tape.data[token] = buf.result()
+            if tape.block and tape.s < tape.cut:
+                return None, None
+        ids = (
+            torch.from_numpy(tape.data[token])
+            .to(query.device, non_blocking=True)
+            .float()[None]
+        )
+    elif tape.length == ROWS:
         ids = local = buf
     else:
         if ticket is not None:
@@ -200,18 +290,31 @@ def select(tape, m, encoded):
             return None, None
         if len(old):
             table = torch.cat((table[:ROWS], tape.get("code", old), table[ROWS:]))
-        if tape.reverse and token in tape.slots:
-            fixed = (
-                torch.from_numpy(tape.slots[token])
-                .to(query.device, non_blocking=True)
-                .long()
-            )
-    dots = ActiveMatch.apply(table, local)
+    if tape.length > ROWS and tape.reverse and token in tape.slots:
+        fixed = (
+            torch.from_numpy(tape.slots[token])
+            .to(query.device, non_blocking=True)
+            .long()
+        )
+    dots = (
+        DirectMatch.apply(table, ids, tape.banks[tape.block, "code"], tape.s)
+        if direct
+        else ActiveMatch.apply(table, local)
+    )
     prior = F.linear(query, m.query_gate, m.mix_bias)
-    chosen, conf, slots = StreamRank.apply(
+    rank = FixedRank if direct and fixed is not None else StreamRank
+    chosen, conf, slots = rank.apply(
         dots, prior, m.sim_gate, m.threshold, ids.float(), fixed
     )
-    if tape.length == ROWS:
+    if direct:
+        record = None
+        if token not in tape.routes:
+            pair = torch.stack((chosen, slots))
+            buf = torch.empty(pair.shape, dtype=pair.dtype, pin_memory=True)
+            buf.copy_(pair, non_blocking=True)
+            record = buf, torch.npu.current_stream().record_event()
+        tape.packed_pages = tape.prepare.submit(pack_history, tape, record)
+    elif tape.length == ROWS:
         tape.routes[token] = chosen.detach()
     elif token not in tape.routes:
         host = torch.stack((chosen, slots)).cpu().numpy()
@@ -238,7 +341,12 @@ def attention(layer, x, layout):
     from .projections import READER, project
 
     tape, i, g = layout.tape, layout.i, layout.geom
-    q, k, v = project(layer, x, READER, None, g.cs)
+    if tape.matrix_replay == "direct":
+        from . import queued
+
+        q, k, v = queued.project(layer, x, g.cs)
+    else:
+        q, k, v = project(layer, x, READER, None, g.cs)
     qc, qp = q.chunk(2, -1)
     if g.scale is not None:
         qc = qc * g.scale
@@ -263,6 +371,15 @@ def attention(layer, x, layout):
             sparse_mode=1,
             inner_precise=1,
         )[0]
+    if tape.matrix_replay == "direct":
+        return queued.Post.apply(
+            x,
+            y.view_as(x),
+            layer.out.weight,
+            layer.ffn,
+            layer.gate.weight,
+            layer.down.weight,
+        )
     x = x + linear(y.view_as(x), layer.out)
     return x + linear(
         torch_npu.npu_swiglu(linear(norm(x, layer.ffn), layer.gate), dim=-1), layer.down

@@ -294,7 +294,10 @@ extern "C" __global__ __aicore__ void choose64(GM_ADDR dots, GM_ADDR ids, GM_ADD
         DataCopy(pos, I[i * 64], N);
         DataCopy(z, L[i * 64], N);
         DataCopy(logp, H[i * 64], N);
-        Duplicate(out, 0.f, B * 16);
+        if (flags)
+            DataCopy(out, Y[i * 16], B * 16);
+        else
+            Duplicate(out, 0.f, B * 16);
         PipeBarrier<PIPE_ALL>();
         Muls(score, z, 4.f, N);
         Adds(bias, z, -1.f, N);
@@ -305,9 +308,12 @@ extern "C" __global__ __aicore__ void choose64(GM_ADDR dots, GM_ADDR ids, GM_ADD
         Add(logp, logp, bias, N);
         PipeBarrier<PIPE_ALL>();
         for (int j = 0; j < B; j++) {
-            best4(pos[j * 64], score[j * 64], out[j * 16]);
+            if (!flags)
+                best4(pos[j * 64], score[j * 64], out[j * 16]);
             for (int k = 0; k < 4; k++) {
                 int q = (int)out.GetValue(j * 16 + 8 + k);
+                if (flags)
+                    out.SetValue(j * 16 + k, q < 0 ? -1.f : pos.GetValue(j * 64 + q));
                 out.SetValue(j * 16 + 4 + k, logp.GetValue(j * 64 + (q < 0 ? 0 : q)));
             }
         }

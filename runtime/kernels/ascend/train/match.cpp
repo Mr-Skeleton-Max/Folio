@@ -10,22 +10,40 @@ constexpr int C = 240, N = 64;
 extern "C" __global__ __aicore__ void match_slots(GM_ADDR table, GM_ADDR indices, GM_ADDR out,
                                                   GM_ADDR gradient, GM_ADDR u, GM_ADDR v, GM_ADDR w,
                                                   GM_ADDR z, uint32_t tasks, uint32_t rows) {
+    // Direct replay uses absolute ordinals. Both code sources contain
+    // exact multiples of 1/256, representable without rounding in BF16.
+    const bool direct = (rows >> 31) != 0;
+    const int start = rows & 0x7fffffff;
+    if (direct)
+        rows = tasks;
+    GlobalTensor<bfloat16_t> past, current;
+    GlobalTensor<float> adj;
+    past.SetGlobalBuffer((__gm__ bfloat16_t *)u);
+    current.SetGlobalBuffer((__gm__ bfloat16_t *)v);
+    adj.SetGlobalBuffer((__gm__ float *)w);
     TPipe pipe;
     TBuf<QuePosition::VECCALC> work;
-    pipe.InitBuffer(work, (2 * N * C + C + 9 * N) * 4);
+    pipe.InitBuffer(work, (2 * N * C + N * C / 2 + 8 + C + 9 * N) * 4);
     auto k = work.Get<float>(), p = k[N * C], q = p[N * C], idx = q[C], s = idx[N], temp = s[4 * N];
     auto mask = temp[2 * N].ReinterpretCast<uint8_t>();
     GlobalTensor<float> x, ids, y;
     x.SetGlobalBuffer((__gm__ float *)table);
     ids.SetGlobalBuffer((__gm__ float *)indices);
     y.SetGlobalBuffer((__gm__ float *)out);
+    auto codes = mask[32].ReinterpretCast<bfloat16_t>();
     for (uint32_t j = GetBlockIdx(); j < tasks; j += GetBlockNum()) {
         DataCopy(idx, ids[j * N], N);
         DataCopy(q, x[(rows + j) * C], C);
         Duplicate(s, 0.f, N * 4);
         PipeBarrier<PIPE_ALL>();
         CompareScalar(mask, idx, 0.f, CMPMODE::GE, N);
-        Duplicate(k, 0.0f, N * C);
+        if (direct) {
+            Duplicate(k, 0.f, N * C / 2);
+            PipeBarrier<PIPE_V>();
+            Cast(codes, k, RoundMode::CAST_RINT, N * C / 2);
+            Cast(codes[N * C / 2], k, RoundMode::CAST_RINT, N * C / 2);
+        } else
+            Duplicate(k, 0.0f, N * C);
         PipeBarrier<PIPE_ALL>();
         uint64_t valid = mask.ReinterpretCast<uint64_t>().GetValue(0);
         int len = valid ? 64 - __builtin_clzll(valid) : 0;
@@ -37,10 +55,19 @@ extern "C" __global__ __aicore__ void match_slots(GM_ADDR table, GM_ADDR indices
         for (uint64_t bits = valid; bits; bits &= bits - 1) {
             int i = __builtin_ctzll(bits);
             int a = (int)idx.GetValue(i);
-            if (a >= 0 && a < (int)rows)
+            if (direct) {
+                if (a < start)
+                    DataCopy(codes[i * C], past[a * C], C);
+                else
+                    DataCopy(codes[i * C], current[(a - start) * C], C);
+            } else if (a >= 0 && a < (int)rows)
                 DataCopy(k[i * C], x[a * C], C);
         }
         PipeBarrier<PIPE_ALL>();
+        if (direct) {
+            Cast(k, codes, RoundMode::CAST_NONE, len * C);
+            PipeBarrier<PIPE_V>();
+        }
         for (int i = 0; i < 3; i++)
             Mul(p[i * 64], k[i * 64], q[i * 64], 64, len, {1, 1, 1, 30, 30, 0});
         Mul(p[192], k[192], q[192], 48, len, {1, 1, 1, 30, 30, 0});
@@ -65,9 +92,20 @@ extern "C" __global__ __aicore__ void match_slots(GM_ADDR table, GM_ADDR indices
 extern "C" __global__ __aicore__ void match_deriv(GM_ADDR table, GM_ADDR recipe, GM_ADDR out,
                                                   GM_ADDR gradient, GM_ADDR u, GM_ADDR v, GM_ADDR w,
                                                   GM_ADDR z, uint32_t tasks, uint32_t rows) {
+    // Direct replay uses absolute ordinals. Both code sources contain
+    // exact multiples of 1/256, representable without rounding in BF16.
+    const bool direct = (rows >> 31) != 0;
+    const int start = rows & 0x7fffffff;
+    if (direct)
+        rows = tasks;
+    GlobalTensor<bfloat16_t> past, current;
+    GlobalTensor<float> adj;
+    past.SetGlobalBuffer((__gm__ bfloat16_t *)u);
+    current.SetGlobalBuffer((__gm__ bfloat16_t *)v);
+    adj.SetGlobalBuffer((__gm__ float *)w);
     TPipe pipe;
     TBuf<QuePosition::VECCALC> work;
-    pipe.InitBuffer(work, (2 * N * C + 2 * C + 6 * N + 32 * N) * 4);
+    pipe.InitBuffer(work, (2 * N * C + N * C / 2 + 8 + 2 * C + 6 * N + 32 * N) * 4);
     auto p = work.Get<float>(), dk = p[N * C], q = dk[N * C], idx = q[C], g = idx[N], dq = g[4 * N],
          bg = dq[C];
     auto mask = bg[32 * N].ReinterpretCast<uint8_t>();
@@ -76,6 +114,7 @@ extern "C" __global__ __aicore__ void match_deriv(GM_ADDR table, GM_ADDR recipe,
     x.SetGlobalBuffer((__gm__ float *)table);
     steps.SetGlobalBuffer((__gm__ float *)recipe);
     y.SetGlobalBuffer((__gm__ float *)out);
+    auto codes = mask[32].ReinterpretCast<bfloat16_t>();
     for (uint32_t j = GetBlockIdx(); j < tasks; j += GetBlockNum()) {
         DataCopy(idx, steps[j * N], N);
         DataCopy(g, grad[j * 4 * N], 4 * N);
@@ -95,10 +134,19 @@ extern "C" __global__ __aicore__ void match_deriv(GM_ADDR table, GM_ADDR recipe,
         for (uint64_t bits = valid; bits; bits &= bits - 1) {
             int i = __builtin_ctzll(bits);
             int a = (int)idx.GetValue(i);
-            if (a >= 0 && a < (int)rows)
+            if (direct) {
+                if (a < start)
+                    DataCopy(codes[i * C], past[a * C], C);
+                else
+                    DataCopy(codes[i * C], current[(a - start) * C], C);
+            } else if (a >= 0 && a < (int)rows)
                 DataCopy(p[i * C], x[a * C], C);
         }
         PipeBarrier<PIPE_ALL>();
+        if (direct) {
+            Cast(p, codes, RoundMode::CAST_NONE, len * C);
+            PipeBarrier<PIPE_V>();
+        }
         for (int i = 0; i < 6; i++) {
             int off = i == 0 ? 0 : i == 1 ? 64 : i == 2 ? 96 : i == 3 ? 120 : i == 4 ? 144 : 208;
             int span = i == 0 || i == 4 ? 64 : i == 2 || i == 3 ? 24 : 32;
@@ -111,9 +159,15 @@ extern "C" __global__ __aicore__ void match_deriv(GM_ADDR table, GM_ADDR recipe,
         for (uint64_t bits = valid; bits; bits &= bits - 1) {
             int i = __builtin_ctzll(bits);
             int a = (int)idx.GetValue(i);
-            if (a < 0 || a >= (int)rows)
-                continue;
-            DataCopy(y[a * C], dk[i * C], C);
+            if (direct && a < start)
+                DataCopy(adj[a * C], dk[i * C], C);
+            else {
+                if (direct)
+                    a -= start;
+                if (a < 0 || a >= (int)rows)
+                    continue;
+                DataCopy(y[a * C], dk[i * C], C);
+            }
             Add(dq, dq, p[i * C], C);
             PipeBarrier<PIPE_V>();
         }

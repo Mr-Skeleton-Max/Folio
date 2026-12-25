@@ -70,9 +70,16 @@ def build(t):
     last = last.masked_fill(ix < 0, -1)
     at = pos[-n:]
     queries = at.view(-1, 512, 1).float()
-    mask = ((old.float()[:, None] > queries) | (last.float()[:, None] < queries))[
-        :, None
-    ]
+    if getattr(t, "matrix_replay", False) == "direct":
+        from kernels.ascend.train.native import launch
+
+        assert n == 32768 and width % 64 == 0 and old.shape == (64, width)
+        mask = torch.empty((64, 1, 512, width), dtype=torch.bool, device=dev)
+        launch("stream_mask", (old.float(), last.float(), mask), width, s)
+    else:
+        mask = ((old.float()[:, None] > queries) | (last.float()[:, None] < queries))[
+            :, None
+        ]
     right = torch.exp2(
         (old - at[511::512, None]).clamp_max(0).float()[..., None] / t.tau
     ).bfloat16()[..., None]

@@ -66,7 +66,12 @@ def compare(net, raw, layout, bank_mib=None, *, matrix=False):
     def evaluate(deep, capacity=None):
         net.zero_grad(set_to_none=True)
         loss, tape = backward(
-            net, raw, layout, deep, capacity, matrix=matrix and capacity is not None
+            net,
+            raw,
+            layout,
+            deep,
+            capacity,
+            matrix=matrix if capacity is not None else False,
         )
         g = torch.cat(
             [p.grad.flatten() for p in net.parameters() if p.grad is not None]
@@ -81,13 +86,16 @@ def compare(net, raw, layout, bank_mib=None, *, matrix=False):
     slots = sum(x.size for x in old.values())
     cos = float(torch.nn.functional.cosine_similarity(g, h, dim=0))
     rel = float((g - h).norm() / g.norm())
+    label = "deep" if bank_mib is None else "bank"
+    if matrix:
+        label = "direct" if matrix == "direct" else "matrix"
     print(
         json.dumps(
             {
                 "length": len(raw),
                 "full": layout is not None,
                 "baseline": a,
-                "matrix" if matrix else ("deep" if bank_mib is None else "bank"): b,
+                label: b,
                 "bank_limit_mib": bank_mib,
                 "cosine": cos,
                 "rel": rel,
@@ -105,6 +113,8 @@ def compare(net, raw, layout, bank_mib=None, *, matrix=False):
 def run(card, arm, mode, k, steps, bank_mib=8192):
     full = arm == "full"
     matrix = mode in ("matrix", "check-matrix")
+    if mode in ("direct", "check-direct"):
+        matrix = "direct"
     use_bank = matrix or mode in ("bank", "check-bank")
     if use_bank and (arm != "folio" or bank_mib < 0):
         raise ValueError("bank mode requires folio and a nonnegative budget in MiB")
@@ -112,7 +122,7 @@ def run(card, arm, mode, k, steps, bank_mib=8192):
         arm not in ("full", "folio") or mode not in ("base", "deep", "check")
     ):
         raise ValueError(
-            "expected folio/full and base/deep/check, or folio and [check-]bank/matrix"
+            "expected folio/full and base/deep/check, or folio and [check-]bank/matrix/direct"
         )
     if k not in (32, 64, 128, 256, 512, 768, 1024) or (full and k > 128):
         raise ValueError("use the original dense replay path above 128k")
@@ -128,7 +138,7 @@ def run(card, arm, mode, k, steps, bank_mib=8192):
     for i in range(steps):
         j = 1024 + 128 * i
         raw = torch.from_numpy(tr[j : j + n // 8192].reshape(-1).astype(np.int64))
-        if mode in ("check", "check-bank", "check-matrix"):
+        if mode in ("check", "check-bank", "check-matrix", "check-direct"):
             compare(net, raw, layout, capacity, matrix=matrix)
             gc.collect()
             continue
@@ -151,6 +161,7 @@ def run(card, arm, mode, k, steps, bank_mib=8192):
         if use_bank:
             stats = getattr(tape, "stats", {})
             extras = {
+                "direct_codes": getattr(tape, "direct_codes", False),
                 "bank_limit_mib": capacity,
                 "spill_mib": stats.get("spilled_mib", 0),
                 "bank_mib": stats.get("device_bank_mib", 0),

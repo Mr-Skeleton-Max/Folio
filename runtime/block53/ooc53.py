@@ -28,12 +28,19 @@ def taps(tape, model, x, key):
 
 
 def align(tape, m, h, hist, mem):
-    x = norm(h, m.unit)
-    query = mem + 0.12 * F.normalize(linear(x, m.second).float(), dim=-1)
+    if getattr(tape, "matrix_replay", False) == "direct":
+        from kernels.ascend.train.queued import Align
+
+        proj, raw_gate = Align.apply(h, m.unit, m.second.weight, m.gate.weight)
+    else:
+        x = norm(h, m.unit)
+        proj = linear(x, m.second).float()
+        raw_gate = linear(x, m.gate).float()
+    query = mem + 0.12 * F.normalize(proj, dim=-1)
     stats = torch.stack(
         [(hist * mem).sum(-1), mem.square().sum(-1), hist.square().sum(-1)], -1
     )
-    gates = linear(x, m.gate).float() + m.affinity(stats)
+    gates = raw_gate + m.affinity(stats)
     values = (torch.stack((hist, query), 2) * gates.exp()[..., None]).flatten(2)
     taps = m.sign[:, None, :] * m.lag.exp()[..., None]
     tape.put("align", values[0, -23:], tail=True)
